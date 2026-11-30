@@ -365,6 +365,10 @@ impl TerminalRegistry {
 }
 
 #[cfg(test)]
+#[path = "../../aionui-runtime/tests/support/native_fixture.rs"]
+mod native_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -378,19 +382,8 @@ mod tests {
         }
     }
 
-    fn shell_params(unix: &str, windows: &str) -> CreateTerminalParams {
-        if cfg!(windows) {
-            params(
-                "powershell.exe",
-                &["-NoProfile", "-NonInteractive", "-Command", windows],
-            )
-        } else {
-            params("sh", &["-c", unix])
-        }
-    }
-
-    fn sleeping_command() -> CreateTerminalParams {
-        shell_params("sleep 30", "Start-Sleep -Seconds 30")
+    fn native_params(args: &[&str]) -> CreateTerminalParams {
+        params(native_fixture::executable().to_str().unwrap(), args)
     }
 
     /// `wait_for_exit` returns as soon as the direct child is reaped, but the
@@ -412,13 +405,9 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(windows, ignore = "spawns POSIX sh/pwd; the registry falls back to cmd on Windows")]
     async fn create_runs_command_and_reports_output_and_exit() {
         let reg = TerminalRegistry::new("conv-t", None);
-        let id = reg
-            .create(shell_params("echo hello_term", "Write-Output hello_term"))
-            .await
-            .unwrap();
+        let id = reg.create(native_params(&["echo", "hello_term"])).await.unwrap();
         let exit = reg.wait_for_exit(&id).await.unwrap();
         assert_eq!(exit.exit_code, Some(0));
         assert!(!exit.signaled);
@@ -429,10 +418,9 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(windows, ignore = "spawns POSIX sh/pwd; the registry falls back to cmd on Windows")]
     async fn output_byte_limit_truncates_from_front() {
         let reg = TerminalRegistry::new("conv-t", None);
-        let mut p = shell_params("printf 'AAAA'; printf 'BBBB'", "[Console]::Write('AAAABBBB')");
+        let mut p = native_params(&["print", "AAAA", "BBBB"]);
         p.output_byte_limit = Some(4);
         let id = reg.create(p).await.unwrap();
         reg.wait_for_exit(&id).await.unwrap();
@@ -442,13 +430,13 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(windows, ignore = "spawns POSIX sh/pwd; the registry falls back to cmd on Windows")]
     async fn kill_terminates_long_command_with_signal() {
         let reg = TerminalRegistry::new("conv-t", None);
-        let id = reg.create(sleeping_command()).await.unwrap();
+        let id = reg.create(native_params(&["sleep", "30000"])).await.unwrap();
         assert!(reg.kill(&id, "test").await);
         let exit = reg.wait_for_exit(&id).await.unwrap();
-        assert!(exit.signaled || exit.exit_code.is_none() || exit.exit_code != Some(0));
+        assert!(exit.signaled);
+        assert_eq!(exit.exit_code, None);
         // Still queryable until release.
         assert!(reg.output(&id).await.is_some());
         assert!(reg.release(&id).await);
@@ -456,11 +444,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(windows, ignore = "spawns POSIX sh/pwd; the registry falls back to cmd on Windows")]
     async fn release_is_idempotent_and_kill_all_clears() {
         let reg = TerminalRegistry::new("conv-t", None);
-        let id1 = reg.create(sleeping_command()).await.unwrap();
-        let _id2 = reg.create(sleeping_command()).await.unwrap();
+        let id1 = reg.create(native_params(&["sleep", "30000"])).await.unwrap();
+        let _id2 = reg.create(native_params(&["sleep", "30000"])).await.unwrap();
         assert!(reg.release(&id1).await);
         assert!(!reg.release(&id1).await);
         reg.kill_all().await;
@@ -477,70 +464,80 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(windows, ignore = "spawns POSIX sh/pwd; the registry falls back to cmd on Windows")]
     async fn bare_compound_command_runs_through_shell() {
         let reg = TerminalRegistry::new("conv-t", None);
-        let mut p = params("echo ready && echo shell_interpreted", &[]);
-        p.args = vec![];
+        let p = params("echo first_command && echo shell_interpreted", &[]);
         let id = reg.create(p).await.unwrap();
         let exit = reg.wait_for_exit(&id).await.unwrap();
         assert_eq!(exit.exit_code, Some(0));
         let snap = wait_for_output_contains(&reg, &id, "shell_interpreted").await;
-        assert!(snap.output.contains("shell_interpreted"), "got: {}", snap.output);
+        assert_eq!(
+            snap.output.lines().map(str::trim).collect::<Vec<_>>(),
+            ["first_command", "shell_interpreted"],
+            "both sides of && must run through the platform shell"
+        );
     }
 
     #[tokio::test]
-    #[cfg_attr(windows, ignore = "spawns POSIX sh/pwd; the registry falls back to cmd on Windows")]
     async fn background_child_holding_stdout_does_not_hang_exit() {
-        // B6: `sh -c 'sleep 30 &'` — the parent exits immediately but the
-        // backgrounded child inherits the stdout pipe, so the read side never
-        // sees EOF. Waiting on stream close alone would hang forever.
+        // The native parent exits after its child confirms that it inherited
+        // stdout. Keep that pipe open until after the exit assertion.
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let release = dir.path().join("release");
+        let completed = dir.path().join("completed");
         let reg = TerminalRegistry::new("conv-t", None);
-        let command = if cfg!(windows) {
-            params(
-                "cmd",
-                &[
-                    "/D",
-                    "/C",
-                    "start /B powershell.exe -NoProfile -Command \"Start-Sleep -Seconds 30\" & echo parent_done",
-                ],
-            )
-        } else {
-            params("sh", &["-c", "sleep 30 & echo parent_done"])
-        };
-        let id = reg.create(command).await.unwrap();
-        let exit = tokio::time::timeout(std::time::Duration::from_secs(5), reg.wait_for_exit(&id))
+        let id = reg
+            .create(native_params(&[
+                "background",
+                ready.to_str().unwrap(),
+                release.to_str().unwrap(),
+                completed.to_str().unwrap(),
+            ]))
             .await
+            .unwrap();
+        let exit = tokio::time::timeout(std::time::Duration::from_secs(5), reg.wait_for_exit(&id)).await;
+        let snap = wait_for_output_contains(&reg, &id, "parent_done").await;
+        std::fs::write(&release, b"release").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !completed.is_file() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background child must acknowledge release before its directory is removed");
+        assert_eq!(std::fs::read_to_string(&completed).unwrap(), "released");
+        let exit = exit
             .expect("exit must be reported once the direct child exits, not when the pipe closes")
             .unwrap();
         assert_eq!(exit.exit_code, Some(0));
-        let snap = wait_for_output_contains(&reg, &id, "parent_done").await;
+        assert!(ready.is_file(), "background child must have started");
+        assert!(
+            snap.output.contains("child_ready"),
+            "child must inherit stdout: {}",
+            snap.output
+        );
         assert!(snap.output.contains("parent_done"), "got: {}", snap.output);
     }
 
     #[tokio::test]
-    #[cfg_attr(windows, ignore = "spawns POSIX sh/pwd; the registry falls back to cmd on Windows")]
     async fn default_cwd_applies_when_agent_sends_none() {
         // A private temp dir per run: the old fixed, shared path
         // (`temp_dir()/aionui-term-cwd-test`) was raced by every parallel test
         // process on the machine, which made this test flaky.
         let dir = tempfile::TempDir::new().unwrap();
         let reg = TerminalRegistry::new("conv-t", Some(dir.path().to_path_buf()));
-        let id = reg
-            .create(params(if cfg!(windows) { "cd" } else { "pwd" }, &[]))
-            .await
-            .unwrap();
-        reg.wait_for_exit(&id).await.unwrap();
-        // `pwd` prints the resolved path (on macOS temp_dir lives under
-        // /var -> /private/var), so compare against the canonicalized full path
-        // rather than only the trailing directory name.
+        let command = if cfg!(windows) { "cd" } else { "pwd" };
+        let id = reg.create(params(command, &[])).await.unwrap();
+        assert_eq!(reg.wait_for_exit(&id).await.unwrap().exit_code, Some(0));
+        // Compare filesystem identity: Unix may resolve /var to /private/var,
+        // and Windows canonical paths include a verbatim prefix absent in cd.
         let canonical = std::fs::canonicalize(dir.path()).unwrap();
-        let needle = dir.path().file_name().unwrap().to_str().unwrap();
-        let snap = wait_for_output_contains(&reg, &id, needle).await;
+        let snap = wait_for_output_contains(&reg, &id, dir.path().file_name().unwrap().to_str().unwrap()).await;
         assert_eq!(
             std::fs::canonicalize(snap.output.trim()).unwrap(),
             canonical,
-            "pwd should report the default cwd; output: {}",
+            "shell should report the default cwd; output: {}",
             snap.output
         );
     }
@@ -551,8 +548,10 @@ mod tests {
         // the frontend's terminal-id-keyed card collides with a stale one.
         let a = TerminalRegistry::new("conv-a", None);
         let b = TerminalRegistry::new("conv-b", None);
-        let id_a = a.create(params("echo done", &[])).await.unwrap();
-        let id_b = b.create(params("echo done", &[])).await.unwrap();
+        let id_a = a.create(native_params(&["echo", "terminal_a"])).await.unwrap();
+        let id_b = b.create(native_params(&["echo", "terminal_b"])).await.unwrap();
         assert_ne!(id_a, id_b);
+        assert_eq!(a.wait_for_exit(&id_a).await.unwrap().exit_code, Some(0));
+        assert_eq!(b.wait_for_exit(&id_b).await.unwrap().exit_code, Some(0));
     }
 }
