@@ -18,7 +18,7 @@ use regex::Regex;
 use tracing::{info, warn};
 
 use crate::factory::aionrs::{
-    map_aionrs_provider, resolve_aionrs_url_and_compat_with_mode, resolve_bedrock_config,
+    map_aionrs_provider, resolve_aionrs_url_and_compat_with_mode, resolve_bedrock_config, resolve_context_window,
     resolve_model_compat_overrides,
 };
 use crate::types::AionrsResolvedConfig;
@@ -95,7 +95,7 @@ impl ProviderHealthCheckService {
             base_url,
             system_prompt: Some("You are a provider health probe. Reply with exactly OK and do not use tools.".into()),
             max_tokens: Some(HEALTH_CHECK_MAX_TOKENS),
-            context_window: None,
+            context_window: resolve_context_window(model_overrides.context_limit, row.context_limit),
             max_turns: Some(1),
             max_tool_call_malformed_turns: Some(1),
             max_tool_call_failure_turns: Some(1),

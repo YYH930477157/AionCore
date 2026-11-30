@@ -9,7 +9,6 @@ use aion_agent::bootstrap::AgentBootstrap;
 use aion_agent::engine::{AgentEngine, WorkspaceRoot};
 use aion_agent::output::OutputSink;
 use aion_agent::session::Session;
-use aion_config::compact::CompactConfig;
 use aion_config::compat::ProviderCompat;
 use aion_config::config::{CliArgs, Config, McpServerConfig, ProviderType};
 use aion_mcp::manager::McpManager;
@@ -38,6 +37,7 @@ use crate::protocol::events::AgentStreamEvent;
 use crate::protocol::send_error::AgentSendError;
 use crate::types::{AionrsResolvedConfig, SendMessageData};
 
+use super::compact_window::apply_engine_compact_window;
 use super::content::build_content_blocks;
 use super::error::{aionrs_engine_error_to_send_error, aionrs_runtime_error_summary};
 
@@ -57,21 +57,6 @@ fn resolve_aionui_config(cli_args: &CliArgs) -> Result<Config, AgentError> {
     config.compat.transport.model_max_tokens = default_transport.model_max_tokens;
 
     Ok(config)
-}
-
-/// Size compaction for the model's context window. A window smaller than the
-/// configured one shrinks the reserve and buffers by the same ratio, so a small
-/// model keeps the same headroom instead of compacting on every turn.
-fn apply_context_window(compact: &mut CompactConfig, window: u64) {
-    let window = usize::try_from(window).unwrap_or(usize::MAX);
-    let configured = compact.context_window;
-    if window < configured {
-        let scale = |tokens: usize| (tokens as u128 * window as u128 / configured as u128) as usize;
-        compact.output_reserve = scale(compact.output_reserve);
-        compact.autocompact_buffer = scale(compact.autocompact_buffer);
-        compact.emergency_buffer = scale(compact.emergency_buffer);
-    }
-    compact.context_window = window;
 }
 
 #[derive(Clone, Debug)]
@@ -227,6 +212,15 @@ impl AionrsAgentManager {
 
         let mut config = resolve_aionui_config(&cli_args)?;
 
+        // The engine compacts before every provider call using its own
+        // thresholds, which default to a 200K window. Point them at the window
+        // resolved for this model/provider, otherwise long conversations
+        // overflow a smaller model long before the engine reacts.
+        let context_limit = config_extra
+            .context_window
+            .and_then(|window| i64::try_from(window).ok());
+        apply_engine_compact_window(&mut config.compact, context_limit);
+
         // Backend-specific overrides
         config.bedrock = config_extra.bedrock_config;
         config.session.enabled = true;
@@ -246,9 +240,6 @@ impl AionrsAgentManager {
                 levels = ?config.compat.reasoning.effort_levels,
                 "Resolved Aionrs model reasoning capability"
             );
-        }
-        if let Some(window) = config_extra.context_window {
-            apply_context_window(&mut config.compact, window);
         }
 
         if let Some(mode) = config_extra.compat_overrides.openai_api_mode {
