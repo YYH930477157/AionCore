@@ -56,7 +56,7 @@ use crate::session::{
     spawn_attach_agent_process_bg,
 };
 use crate::team_run::TeamRunManager;
-use crate::types::{Team, TeamAgent, TeamTask, TeammateRole};
+use crate::types::{TaskStatus, Team, TeamAgent, TeamTask, TeammateRole};
 use crate::work_coordinator::{
     McpRefreshDisposition, ObserveMessagesResult, RuntimeConstraint, RuntimeRestartRejection,
 };
@@ -2471,6 +2471,29 @@ impl TeamSessionService {
                 debug!(
                     team_id,
                     matched_idle_count, "team idle cleanup skipped because at least one member has an active lease"
+                );
+                continue;
+            }
+
+            // A team may have no currently-running turn while work is still
+            // assigned on the task board. Do not tear down its session in
+            // that gap: task-board work needs the live MCP/event-loop path to
+            // deliver a wake message to its owner. Fail closed if the board
+            // cannot be read.
+            let has_active_board_work = session
+                .task_board()
+                .list_tasks(&team_id)
+                .await
+                .map(|tasks| {
+                    tasks
+                        .iter()
+                        .any(|task| matches!(task.status, TaskStatus::Pending | TaskStatus::InProgress))
+                })
+                .unwrap_or(true);
+            if has_active_board_work {
+                debug!(
+                    team_id,
+                    matched_idle_count, "team idle cleanup skipped because task-board work is active"
                 );
                 continue;
             }
