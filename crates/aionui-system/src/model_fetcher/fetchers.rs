@@ -77,9 +77,7 @@ pub(crate) async fn fetch_for_platform(
 ) -> Result<FetchedModels, SystemError> {
     let key = primary_key(&config.api_key);
     match config.platform.as_str() {
-        "anthropic" | "claude" => fetch_anthropic(client, &config.base_url, key)
-            .await
-            .map(Into::into),
+        "anthropic" | "claude" => fetch_anthropic(client, &config.base_url, key).await.map(Into::into),
         "gemini" => fetch_gemini(client, &config.base_url, key).await,
         "bedrock" => fetch_bedrock(config).await.map(Into::into),
         "vertex-ai" => Ok(vertex_ai_models().into()),

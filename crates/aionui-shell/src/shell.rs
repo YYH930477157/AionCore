@@ -138,8 +138,7 @@ impl ShellService {
 
 fn validate_file_exists(file_path: &str) -> Result<std::path::PathBuf, ShellError> {
     let path = Path::new(file_path);
-    let canonical = dunce::canonicalize(path)
-        .map_err(|_| ShellError::FileNotFound(file_path.to_owned()))?;
+    let canonical = dunce::canonicalize(path).map_err(|_| ShellError::FileNotFound(file_path.to_owned()))?;
     if !canonical.is_file() {
         return Err(ShellError::FileNotFound(file_path.to_owned()));
     }
@@ -148,8 +147,7 @@ fn validate_file_exists(file_path: &str) -> Result<std::path::PathBuf, ShellErro
 
 fn validate_path_exists(file_path: &str) -> Result<std::path::PathBuf, ShellError> {
     let path = Path::new(file_path);
-    let canonical = dunce::canonicalize(path)
-        .map_err(|_| ShellError::FileNotFound(file_path.to_owned()))?;
+    let canonical = dunce::canonicalize(path).map_err(|_| ShellError::FileNotFound(file_path.to_owned()))?;
     if !canonical.exists() {
         return Err(ShellError::FileNotFound(file_path.to_owned()));
     }
@@ -158,8 +156,7 @@ fn validate_path_exists(file_path: &str) -> Result<std::path::PathBuf, ShellErro
 
 fn validate_directory_exists(dir_path: &str) -> Result<std::path::PathBuf, ShellError> {
     let path = Path::new(dir_path);
-    let canonical = dunce::canonicalize(path)
-        .map_err(|_| ShellError::DirectoryNotFound(dir_path.to_owned()))?;
+    let canonical = dunce::canonicalize(path).map_err(|_| ShellError::DirectoryNotFound(dir_path.to_owned()))?;
     if !canonical.is_dir() {
         return Err(ShellError::DirectoryNotFound(dir_path.to_owned()));
     }

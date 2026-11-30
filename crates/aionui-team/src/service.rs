@@ -1845,10 +1845,10 @@ impl TeamSessionService {
         // If the previous session had an active team run, carry it forward so
         // team tools (e.g. team_send_message) don't fail with "no active team
         // run for run-scoped wake" after a session restart.
-        if let Some(ref run_id) = carried_run_id {
-            if let Err(e) = session.team_run_manager().resume_run(run_id.clone()) {
-                tracing::warn!(team_id, error = %e, "failed to resume team run after session restart");
-            }
+        if let Some(ref run_id) = carried_run_id
+            && let Err(e) = session.team_run_manager().resume_run(run_id.clone())
+        {
+            tracing::warn!(team_id, error = %e, "failed to resume team run after session restart");
         }
         drop(membership_guard);
         drop(ensure_guard);
