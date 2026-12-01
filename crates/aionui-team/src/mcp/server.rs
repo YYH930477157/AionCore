@@ -623,6 +623,13 @@ async fn exec_describe_assistant(
 const MAX_INBOX_MESSAGES: usize = 50;
 const MAX_INBOX_CONTENT_CHARS: usize = 4_000;
 const INBOX_TRUNCATION_MARKER: &str = "\n[truncated]";
+/// Returned with an empty inbox. A lead once waited for reports by calling
+/// team_read_messages 27 times inside one 17-minute turn: the user's own
+/// messages queued behind that turn the whole time.
+const INBOX_EMPTY_NOTE: &str = "No unread messages. Do not wait for a report or a reply by calling \
+     team_read_messages again: end your turn now. Every new message wakes you in a new turn, together \
+     with the others that arrived meanwhile.";
+
 const INBOX_TRUNCATION_NOTE: &str = "Content exceeded the inbox preview limit and was truncated. \
      This message stays unread and will be redelivered in full on a later turn; \
      do not act on this preview alone.";
@@ -746,14 +753,18 @@ fn render_inbox_page(page: InboxPage) -> RenderedInbox {
         .collect::<Vec<_>>();
     let returned_count = messages.len();
     let has_more = remaining_after_page > 0;
+    let mut value = json!({
+        "messages": messages,
+        "returned_count": returned_count,
+        "total_unread_count": total_unread_count,
+        "has_more": has_more,
+        "next_since_message_id": if has_more { last_message_id } else { None },
+    });
+    if total_unread_count == 0 {
+        value["note"] = json!(INBOX_EMPTY_NOTE);
+    }
     RenderedInbox {
-        value: json!({
-            "messages": messages,
-            "returned_count": returned_count,
-            "total_unread_count": total_unread_count,
-            "has_more": has_more,
-            "next_since_message_id": if has_more { last_message_id } else { None },
-        }),
+        value,
         observable_message_ids,
     }
 }
@@ -1659,7 +1670,13 @@ mod tests {
             "messages returned in full are acknowledged with the turn"
         );
 
+        assert!(value.get("note").is_none(), "no waiting hint when messages came back");
+
         let empty = render(Vec::new(), None);
+        assert_eq!(
+            empty.value["note"], INBOX_EMPTY_NOTE,
+            "an empty inbox tells the agent to end its turn instead of polling"
+        );
         assert_eq!(empty.value["messages"], json!([]));
         assert_eq!(empty.value["returned_count"], 0);
         assert_eq!(empty.value["total_unread_count"], 0);

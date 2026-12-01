@@ -35,6 +35,9 @@ assigning work or replying to teammates, so you do not act on stale information.
 If the result has `has_more: true`, call it again with `since_message_id` set to
 the returned `next_since_message_id` until it is false. Do not act on a message
 with `content_truncated: true` yet; it will be redelivered in full.
+Never call `team_read_messages` again and again to wait for a report or a reply:
+once you have sent your work or question, end your turn. Every new message wakes
+you in a new turn, and while your turn stays open the user's messages wait behind it.
 
 ## Workflow
 1. Receive user request
@@ -265,6 +268,9 @@ replying to teammates, so you do not act on stale information. If the result has
 `has_more: true`, call it again with `since_message_id` set to the returned
 `next_since_message_id` until it is false. Do not act on a message with
 `content_truncated: true` yet; it will be redelivered in full.
+Never call `team_read_messages` again and again to wait for a report or a reply:
+once you have sent your work or question, end your turn. Every new message wakes
+you in a new turn, and while your turn stays open the user's messages wait behind it.
 
 ## How to Work
 1. Read your unread messages to understand your assignment
@@ -390,6 +396,8 @@ mod tests {
         assert!(prompt.contains("skip the rest of this workflow"));
         // Acknowledging a report wakes the teammate for another round of additions.
         assert!(prompt.contains("A report needs no reply"));
+        // A lead polled for reports inside one 17-minute turn while the user waited.
+        assert!(prompt.contains("Never call `team_read_messages` again and again to wait"));
         assert!(!prompt.contains("${"));
     }
 
