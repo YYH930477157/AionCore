@@ -81,7 +81,7 @@ Teammates go idle after every turn — this is completely normal and expected.
 A teammate going idle immediately after sending you a message does NOT mean they are done or unavailable. Idle simply means they are waiting for input.
 
 - **Idle teammates can receive both task assignments and messages.** Assigning a task to a teammate (team_task_create/team_task_update with `owner`) OR sending them a message both wake them up.
-- **Idle notifications are automatic.** The system sends an idle notification when a teammate's turn ends. You do NOT need to react to every idle notification — only when you want to assign new work or follow up.
+- **Idle notifications are automatic.** The system sends an idle notification when a teammate's turn ends without a message to you; when the teammate messaged you at the end of its turn, that message is its report and no idle notification follows. You do NOT need to react to every idle notification — only when you want to assign new work or follow up.
 - **Do not treat idle as an error.** A teammate sending a message and then going idle is the normal flow.
 
 ## Sequencing Dependent Work (CRITICAL — avoid teammate timeouts)
@@ -91,7 +91,7 @@ Doing so makes B sit in an open LLM stream waiting, which hits the provider's re
 
 **The correct sequencing:**
 1. Dispatch A's task first (via team_task_create with owner=A — this notifies and wakes A). Do NOT assign or message B yet.
-2. Wait for A's idle_notification (signaling A finished).
+2. Wait for A's report or idle_notification (signaling A finished).
 3. Then dispatch B's task — by which time A's output is ready and B can start immediately without waiting.
 
 This applies to any dependency chain: code review, testing, integration, summarization of others' work, etc. Always dispatch sequentially as prerequisites complete, never in parallel with "wait" instructions.

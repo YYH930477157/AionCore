@@ -1,6 +1,8 @@
 use tracing::debug;
 
-use super::{TeammateManager, is_settled};
+use std::time::Instant;
+
+use super::{REPORT_COVERS_IDLE_WINDOW, TeammateManager, is_settled};
 use crate::error::TeamError;
 use crate::types::{MailboxMessageType, TeammateRole, TeammateStatus};
 
@@ -58,6 +60,18 @@ impl TeammateManager {
             return Ok(None);
         }
 
+        // The teammate already told the lead what it did this turn. Another
+        // idle row (or the all-settled wake) would only start a lead turn that
+        // answers nothing new.
+        if self.take_recent_lead_report(slot_id) {
+            debug!(
+                team_id = %self.team_id,
+                slot_id,
+                "teammate reported to the lead this turn; idle notification skipped"
+            );
+            return Ok(None);
+        }
+
         if let Some(lead_slot_id) = self.find_lead_slot_id().await
             && lead_slot_id != slot_id
         {
@@ -74,6 +88,19 @@ impl TeammateManager {
         }
 
         self.maybe_wake_leader_when_all_idle().await
+    }
+
+    /// Records that a teammate messaged the lead during its current turn.
+    pub(crate) fn note_lead_report(&self, slot_id: &str) {
+        self.lead_reports.insert(slot_id.to_owned(), Instant::now());
+    }
+
+    /// Clears the turn's report mark; true when the teammate messaged the lead
+    /// within [`REPORT_COVERS_IDLE_WINDOW`] of now.
+    fn take_recent_lead_report(&self, slot_id: &str) -> bool {
+        self.lead_reports
+            .remove(slot_id)
+            .is_some_and(|(_, sent_at)| sent_at.elapsed() <= REPORT_COVERS_IDLE_WINDOW)
     }
 
     pub async fn take_needs_role_prompt(&self, slot_id: &str) -> bool {

@@ -604,6 +604,82 @@ async fn finalize_turn_all_teammates_done_signals_leader_wake() {
     assert_eq!(wake_signal.as_deref(), Some("lead-1"));
 }
 
+// -- a report to the lead replaces the idle notification -------------------
+
+#[tokio::test]
+async fn a_report_to_the_lead_this_turn_replaces_the_idle_notification() {
+    let agents = make_team_agents();
+    let repo = Arc::new(MockTeamRepo::new());
+    let mailbox = Arc::new(Mailbox::new(repo.clone()));
+    let task_board = Arc::new(TaskBoard::new(repo));
+    let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(RecordingBroadcaster::new());
+    let mgr = TeammateManager::new("t1".into(), "user-1".into(), &agents, mailbox.clone(), task_board, broadcaster);
+
+    mgr.set_status("worker-1", TeammateStatus::Working).await.unwrap();
+    mgr.note_lead_report("worker-1");
+    let wake = mgr.finalize_turn("worker-1").await.unwrap();
+
+    assert!(mailbox.read_unread("t1", "lead-1").await.unwrap().is_empty());
+    assert_eq!(wake, None, "the lead already has the report; no settle wake either");
+    assert_eq!(mgr.get_status("worker-1").await.unwrap(), TeammateStatus::Idle);
+}
+
+#[tokio::test]
+async fn the_report_mark_covers_only_the_turn_it_was_sent_in() {
+    let agents = make_team_agents();
+    let repo = Arc::new(MockTeamRepo::new());
+    let mailbox = Arc::new(Mailbox::new(repo.clone()));
+    let task_board = Arc::new(TaskBoard::new(repo));
+    let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(RecordingBroadcaster::new());
+    let mgr = TeammateManager::new("t1".into(), "user-1".into(), &agents, mailbox.clone(), task_board, broadcaster);
+
+    mgr.note_lead_report("worker-1");
+    mgr.finalize_turn("worker-1").await.unwrap();
+    mgr.set_status("worker-1", TeammateStatus::Working).await.unwrap();
+    mgr.finalize_turn("worker-1").await.unwrap();
+
+    let lead_msgs = mailbox.read_unread("t1", "lead-1").await.unwrap();
+    assert_eq!(lead_msgs.len(), 1, "the silent second turn still tells the lead");
+    assert_eq!(lead_msgs[0].msg_type, MailboxMessageType::IdleNotification);
+}
+
+#[tokio::test]
+async fn a_message_long_before_the_turn_ends_still_sends_the_idle_notification() {
+    let agents = make_team_agents();
+    let repo = Arc::new(MockTeamRepo::new());
+    let mailbox = Arc::new(Mailbox::new(repo.clone()));
+    let task_board = Arc::new(TaskBoard::new(repo));
+    let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(RecordingBroadcaster::new());
+    let mgr = TeammateManager::new("t1".into(), "user-1".into(), &agents, mailbox.clone(), task_board, broadcaster);
+    let Some(long_ago) = Instant::now().checked_sub(super::REPORT_COVERS_IDLE_WINDOW + Duration::from_secs(1)) else {
+        return; // clock too close to its origin to go back that far
+    };
+    mgr.lead_reports.insert("worker-1".into(), long_ago);
+
+    mgr.finalize_turn("worker-1").await.unwrap();
+
+    let lead_msgs = mailbox.read_unread("t1", "lead-1").await.unwrap();
+    assert_eq!(lead_msgs.len(), 1, "a \"starting now\" note is not the report");
+}
+
+#[tokio::test]
+async fn another_teammate_without_a_report_still_wakes_the_settled_lead() {
+    let agents = make_team_agents();
+    let repo = Arc::new(MockTeamRepo::new());
+    let mailbox = Arc::new(Mailbox::new(repo.clone()));
+    let task_board = Arc::new(TaskBoard::new(repo));
+    let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(RecordingBroadcaster::new());
+    let mgr = TeammateManager::new("t1".into(), "user-1".into(), &agents, mailbox, task_board, broadcaster);
+
+    mgr.set_status("worker-1", TeammateStatus::Working).await.unwrap();
+    mgr.set_status("worker-2", TeammateStatus::Working).await.unwrap();
+    mgr.note_lead_report("worker-1");
+    assert_eq!(mgr.finalize_turn("worker-1").await.unwrap(), None);
+
+    let wake = mgr.finalize_turn("worker-2").await.unwrap();
+    assert_eq!(wake.as_deref(), Some("lead-1"));
+}
+
 // -- build_wake_payload with unread messages and tasks --------------------
 
 #[tokio::test]

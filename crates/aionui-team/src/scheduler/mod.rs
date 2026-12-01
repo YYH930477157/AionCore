@@ -34,6 +34,12 @@ pub const WAKE_TIMEOUT_MS: u64 = 60_000;
 
 pub(crate) const FINALIZE_DEDUP_WINDOW: Duration = Duration::from_secs(5);
 
+/// A teammate message to the lead sent this long before the teammate's turn
+/// ends still counts as its report: the lead hears nothing more when that turn
+/// ends. An older message (a "starting now" note before long work) does not,
+/// so the lead still learns when the work is done.
+pub(crate) const REPORT_COVERS_IDLE_WINDOW: Duration = Duration::from_secs(120);
+
 // ---------------------------------------------------------------------------
 // normalize_name — canonical form for agent-name conflict checks
 // ---------------------------------------------------------------------------
@@ -124,6 +130,9 @@ pub struct TeammateManager {
     // and double-write the IdleNotification (aionui-audit 4.3, 8 #3).
     pub(crate) finalized_turns: Arc<DashMap<String, Instant>>,
     pub(crate) wake_timeouts: Arc<DashMap<String, tokio::task::JoinHandle<()>>>,
+    /// When each teammate last messaged the lead during its current turn.
+    /// Taken (and cleared) when that turn ends; see [`REPORT_COVERS_IDLE_WINDOW`].
+    pub(crate) lead_reports: DashMap<String, Instant>,
 }
 
 impl TeammateManager {
@@ -158,6 +167,7 @@ impl TeammateManager {
             active_wakes: DashSet::new(),
             finalized_turns: Arc::new(DashMap::new()),
             wake_timeouts: Arc::new(DashMap::new()),
+            lead_reports: DashMap::new(),
         }
     }
 

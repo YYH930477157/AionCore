@@ -930,6 +930,9 @@ impl TeamSession {
         }
 
         let commit = self.commit_persisted_enqueue(&lease, mailbox_message.id).await?;
+        if to_agent.role == TeammateRole::Lead && from_slot_id != to_slot_id {
+            self.scheduler.note_lead_report(from_slot_id);
+        }
         self.event_loops.notify(to_slot_id);
         Ok(AgentMessageQueueResult {
             team_run_id: commit.team_run_id,
@@ -4649,6 +4652,44 @@ mod tests {
             session.take_withdrawn_notes("worker-1").is_none(),
             "the note is used once"
         );
+        session.stop();
+    }
+
+    fn idle_rows_to_lead(repo: &MockTeamRepo) -> usize {
+        repo.state
+            .lock()
+            .unwrap()
+            .messages
+            .iter()
+            .filter(|row| row.to_agent_id == "lead-1" && row.msg_type == "idle_notification")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_teammate_report_to_the_lead_replaces_its_idle_notification() {
+        let (session, repo) = start_session_with(empty_task_manager()).await;
+
+        session
+            .send_agent_message_from_agent("worker-1", "lead-1", "report: done", None)
+            .await
+            .unwrap();
+        session.scheduler.finalize_turn("worker-1").await.unwrap();
+
+        assert_eq!(idle_rows_to_lead(&repo), 0);
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn a_teammate_that_did_not_message_the_lead_still_sends_its_idle_notification() {
+        let (session, repo) = start_session_with(empty_task_manager()).await;
+
+        session
+            .send_agent_message_from_agent("lead-1", "worker-1", "please check", None)
+            .await
+            .unwrap();
+        session.scheduler.finalize_turn("worker-1").await.unwrap();
+
+        assert_eq!(idle_rows_to_lead(&repo), 1);
         session.stop();
     }
 
