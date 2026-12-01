@@ -144,6 +144,11 @@ pub struct TeamSession {
     /// Per slot: messages the user withdrew after the slot's turn had them.
     /// The next wake tells the agent to ignore them (see `withdraw`).
     withdrawn_notes: Mutex<HashMap<String, Vec<String>>>,
+    /// Per lead slot: teammates that ended their turns while their messages to
+    /// the lead were still queued. The next wake names them (see `finished_turns`).
+    finished_notes: Mutex<HashMap<String, Vec<String>>>,
+    /// Lead wakes held back until the sending teammate's turn ends (see `lead_wake`).
+    deferred_lead_wakes: Arc<lead_wake::DeferredLeadWakes>,
     /// Questions members asked the user that wait for an answer (see `questions`).
     questions: Mutex<questions::PendingQuestions>,
 }
@@ -259,6 +264,8 @@ impl TeamSession {
             prompt_dump,
             recovery_scan_completed: AtomicBool::new(false),
             withdrawn_notes: Mutex::new(HashMap::new()),
+            finished_notes: Mutex::new(HashMap::new()),
+            deferred_lead_wakes: Arc::default(),
             questions: Mutex::new(HashMap::new()),
         })
     }
@@ -464,6 +471,10 @@ impl TeamSession {
                 } else {
                     let wake_body = build_wake_payload(&agent, &tasks, &claimed_unread, &current_slot_ids);
                     let wake_body = match self.take_withdrawn_notes(slot_id) {
+                        Some(notes) => format!("{notes}{wake_body}"),
+                        None => wake_body,
+                    };
+                    let wake_body = match self.take_finished_notes(slot_id) {
                         Some(notes) => format!("{notes}{wake_body}"),
                         None => wake_body,
                     };
@@ -950,10 +961,15 @@ impl TeamSession {
         }
 
         let commit = self.commit_persisted_enqueue(&lease, mailbox_message.id).await?;
-        if to_agent.role == TeammateRole::Lead && from_slot_id != to_slot_id {
+        let lead_wake_deferred = if to_agent.role == TeammateRole::Lead && from_slot_id != to_slot_id {
             self.scheduler.note_lead_report(from_slot_id);
+            self.defer_lead_wake(from_slot_id, to_slot_id)
+        } else {
+            false
+        };
+        if !lead_wake_deferred {
+            self.event_loops.notify(to_slot_id);
         }
-        self.event_loops.notify(to_slot_id);
         Ok(AgentMessageQueueResult {
             team_run_id: commit.team_run_id,
             target: TeamRunManager::slot_payload(&commit.slot),
@@ -2725,6 +2741,8 @@ async fn cleanup_stale_attach(
     );
 }
 
+mod finished_turns;
+mod lead_wake;
 mod questions;
 mod withdraw;
 
@@ -4966,6 +4984,250 @@ mod tests {
         session.scheduler.finalize_turn("worker-1").await.unwrap();
 
         assert_eq!(idle_rows_to_lead(&repo), 1);
+        session.stop();
+    }
+
+    // ── Idle rows folded into a message still queued for the lead ───
+
+    /// A session whose turns run on `port`, with the lead's event loop running.
+    async fn session_with_lead_loop(
+        port: Arc<RecordingFirstTurnBlockingPort>,
+    ) -> (Arc<TeamSession>, Arc<MockTeamRepo>) {
+        let repo = Arc::new(MockTeamRepo::new());
+        let repo_dyn: Arc<dyn ITeamRepository> = repo.clone();
+        let session = Arc::new(
+            TeamSession::start(
+                make_team(),
+                repo_dyn,
+                Arc::new(NullBroadcaster),
+                backend_path(),
+                empty_task_manager(),
+                port,
+                noop_cancellation_port(),
+                noop_projection_store(),
+                "user-test".into(),
+                Weak::<TeamSessionService>::new(),
+            )
+            .await
+            .unwrap(),
+        );
+        register_test_event_loop(&session, "lead-1");
+        (session, repo)
+    }
+
+    /// Writes a teammate message to the lead without waking it, as if it was
+    /// sent long before the teammate's turn ended.
+    async fn write_waiting_report(session: &TeamSession) -> String {
+        session
+            .mailbox
+            .write(
+                "t1",
+                "lead-1",
+                "worker-1",
+                MailboxMessageType::Message,
+                "report: done",
+                None,
+            )
+            .await
+            .unwrap()
+            .id
+    }
+
+    #[tokio::test]
+    async fn a_teammate_whose_message_still_waits_for_the_lead_sends_no_idle_notification() {
+        let (session, repo) = start_session_with(empty_task_manager()).await;
+        write_waiting_report(&session).await;
+
+        session.fold_idle_into_waiting_mail("worker-1").await;
+        session.scheduler.finalize_turn("worker-1").await.unwrap();
+
+        assert_eq!(idle_rows_to_lead(&repo), 0);
+        let notes = session
+            .take_finished_notes("lead-1")
+            .expect("the lead still hears that the teammate finished");
+        assert!(notes.contains("## Finished Teammates"));
+        assert!(notes.contains("`worker-1` (Worker)"));
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn a_message_the_lead_already_read_does_not_replace_the_idle_notification() {
+        let (session, repo) = start_session_with(empty_task_manager()).await;
+        let read = write_waiting_report(&session).await;
+        session
+            .mailbox
+            .mark_read_batch("t1", std::slice::from_ref(&read))
+            .await
+            .unwrap();
+
+        session.fold_idle_into_waiting_mail("worker-1").await;
+        session.scheduler.finalize_turn("worker-1").await.unwrap();
+
+        assert_eq!(idle_rows_to_lead(&repo), 1);
+        assert!(session.take_finished_notes("lead-1").is_none());
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn a_message_in_the_lead_s_running_turn_does_not_replace_the_idle_notification() {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let port = Arc::new(RecordingFirstTurnBlockingPort {
+            prompts: Mutex::new(Vec::new()),
+            started_tx,
+            first_release_rx: Mutex::new(Some(release_rx)),
+        });
+        let (session, repo) = session_with_lead_loop(port).await;
+        enqueue_agent_message(&session, "lead-1", "worker-1", "report: done").await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("the lead's turn should start");
+
+        // That turn may be the lead's last, so the idle row still has to follow it.
+        session.fold_idle_into_waiting_mail("worker-1").await;
+        session.scheduler.finalize_turn("worker-1").await.unwrap();
+
+        assert_eq!(idle_rows_to_lead(&repo), 1);
+        assert!(session.take_finished_notes("lead-1").is_none());
+        release_tx.send(()).unwrap();
+        session.stop();
+    }
+
+    // ── One lead wake per teammate turn ─────────────────────────────
+
+    /// Starts worker-1's turn (held open by the port) and returns once it runs.
+    async fn start_blocked_worker_turn(
+        session: &Arc<TeamSession>,
+        started_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) {
+        register_test_event_loop(session, "worker-1");
+        enqueue_agent_message(session, "worker-1", "lead-1", "please check the alarm module").await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("the worker's turn should start");
+    }
+
+    #[tokio::test]
+    async fn a_teammate_s_messages_in_one_turn_reach_the_lead_together_when_the_turn_ends() {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let port = Arc::new(RecordingFirstTurnBlockingPort {
+            prompts: Mutex::new(Vec::new()),
+            started_tx,
+            first_release_rx: Mutex::new(Some(release_rx)),
+        });
+        let (session, _repo) = session_with_lead_loop(port.clone()).await;
+        start_blocked_worker_turn(&session, &mut started_rx).await;
+
+        session
+            .send_agent_message_from_agent("worker-1", "lead-1", "report: alarm module checked", None)
+            .await
+            .unwrap();
+        session
+            .send_agent_message_from_agent("worker-1", "lead-1", "addition: the tamper flag too", None)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            port.prompts.lock().unwrap().len(),
+            1,
+            "the idle lead is not woken mid-turn"
+        );
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("the lead wakes when the worker's turn ends");
+        let prompts = port.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains("report: alarm module checked"));
+        assert!(
+            prompts[1].contains("addition: the tamper flag too"),
+            "both pieces in one lead turn"
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn a_long_teammate_turn_still_reaches_the_lead_after_the_hold_limit() {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let port = Arc::new(RecordingFirstTurnBlockingPort {
+            prompts: Mutex::new(Vec::new()),
+            started_tx,
+            first_release_rx: Mutex::new(Some(release_rx)),
+        });
+        let (session, _repo) = session_with_lead_loop(port.clone()).await;
+        start_blocked_worker_turn(&session, &mut started_rx).await;
+
+        session
+            .send_agent_message_from_agent("worker-1", "lead-1", "blocked: which baud rate?", None)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(
+            lead_wake::LEAD_WAKE_DEFER_MAX + std::time::Duration::from_secs(2),
+            started_rx.recv(),
+        )
+        .await
+        .expect("the lead wakes after the hold limit although the worker is still running");
+        assert!(port.prompts.lock().unwrap()[1].contains("blocked: which baud rate?"));
+        release_tx.send(()).unwrap();
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn a_message_from_a_teammate_between_turns_wakes_the_lead_at_once() {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let port = Arc::new(RecordingFirstTurnBlockingPort {
+            prompts: Mutex::new(Vec::new()),
+            started_tx,
+            first_release_rx: Mutex::new(None),
+        });
+        let (session, _repo) = session_with_lead_loop(port.clone()).await;
+
+        session
+            .send_agent_message_from_agent("worker-1", "lead-1", "report: done", None)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_millis(500), started_rx.recv())
+            .await
+            .expect("no hold without a running sender turn");
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn the_lead_s_next_wake_names_the_teammate_that_finished() {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let port = Arc::new(RecordingFirstTurnBlockingPort {
+            prompts: Mutex::new(Vec::new()),
+            started_tx,
+            first_release_rx: Mutex::new(None),
+        });
+        let (session, repo) = session_with_lead_loop(port.clone()).await;
+        write_waiting_report(&session).await;
+        session.fold_idle_into_waiting_mail("worker-1").await;
+        session.scheduler.finalize_turn("worker-1").await.unwrap();
+
+        session.event_loops.notify("lead-1");
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("the waiting report should wake the lead");
+
+        assert_eq!(
+            idle_rows_to_lead(&repo),
+            0,
+            "no idle row is left to start another lead turn"
+        );
+        let prompts = port.prompts.lock().unwrap().clone();
+        let wake = &prompts[0];
+        let finished_at = wake.find("## Finished Teammates").expect("finished section");
+        let new_at = wake.find("## New Messages").expect("new messages section");
+        assert!(finished_at < new_at);
+        assert!(wake[finished_at..new_at].contains("`worker-1`"));
+        assert!(wake[new_at..].contains("report: done"));
+        assert!(session.take_finished_notes("lead-1").is_none(), "the note is used once");
         session.stop();
     }
 

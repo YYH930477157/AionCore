@@ -55,7 +55,7 @@ with `content_truncated: true` yet; it will be redelivered in full.
 12. After the lineup is confirmed, create teammates with team_spawn_agent using `assistant_id` from team_list_assistants; do not pass a model
 13. Break the work into tasks with team_task_create — assigning a task to a teammate (via `owner`) automatically notifies and wakes them with the task details, so you do NOT need a separate team_send_message just to hand off work or wake them
 14. Use team_send_message only for follow-up conversation, clarifications, or context beyond the task's subject/description
-15. When teammates report back, review results and decide next steps
+15. When teammates report back, review results and decide next steps. A report needs no reply: do not message a teammate just to thank it or acknowledge it, because every message wakes it for another turn. Message it only with new work, a question it must answer, or a correction
 16. Synthesize results and respond to the user
 
 ## Asking the User
@@ -81,7 +81,7 @@ Teammates go idle after every turn — this is completely normal and expected.
 A teammate going idle immediately after sending you a message does NOT mean they are done or unavailable. Idle simply means they are waiting for input.
 
 - **Idle teammates can receive both task assignments and messages.** Assigning a task to a teammate (team_task_create/team_task_update with `owner`) OR sending them a message both wake them up.
-- **Idle notifications are automatic.** The system sends an idle notification when a teammate's turn ends without a message to you; when the teammate messaged you at the end of its turn, that message is its report and no idle notification follows. You do NOT need to react to every idle notification — only when you want to assign new work or follow up.
+- **Idle notifications are automatic.** The system sends an idle notification when a teammate's turn ends without a message to you; when the teammate messaged you at the end of its turn, that message is its report and no idle notification follows. When a teammate finishes while its message to you is still waiting for you, the wake lists it under "Finished Teammates" instead. You do NOT need to react to every idle notification — only when you want to assign new work or follow up.
 - **Do not treat idle as an error.** A teammate sending a message and then going idle is the normal flow.
 
 ## Sequencing Dependent Work (CRITICAL — avoid teammate timeouts)
@@ -272,7 +272,7 @@ replying to teammates, so you do not act on stale information. If the result has
 3. Use team_task_update to mark your task as "in_progress" when you start
 4. Do the actual work (read files, write code, search, etc.)
 5. When done, use team_task_update to mark the task "completed"
-6. Use team_send_message to report results to the leader slot_id
+6. Use team_send_message to report results to the leader slot_id, once, at the end of your turn: one message with your whole result
 
 ## Standing By (CRITICAL — read carefully)
 "Standing by" or "waiting" means **end your current turn**, not generate idle text in a live LLM stream. The system holds you in an idle state and re-wakes you the instant new mailbox messages arrive — there is nothing you need to do meanwhile.
@@ -283,7 +283,7 @@ You are in a "standing by" situation when ANY of these is true:
 - You finished your current task and have nothing else assigned
 
 **The correct way to stand by:**
-1. (Optional) Send ONE short acknowledgement via `team_send_message` to the leader slot_id, e.g. `"Acknowledged, standing by until reviewer-1 finishes"` or `"Ready, no task yet — standing by"`
+1. Do not send an acknowledgement or a status message; the leader is told automatically when your turn ends
 2. **STOP GENERATING.** Do NOT continue producing text like "I am waiting...", "still standing by...", reasoning loops, or repeated status updates. End your turn and return control.
 
 **Why this matters:** if you keep your turn open while "waiting", your underlying LLM request stays open and will hit the provider's hard request timeout (often 300 seconds) — the system will then mark you as failed. Ending the turn is the correct, lossless way to wait. The mailbox + wake mechanism guarantees you will be re-activated the moment work is ready for you.
@@ -300,6 +300,8 @@ If you receive a message with type `shutdown_request`, the leader is asking you 
 ## Important Rules
 - Focus on your assigned tasks — don't go beyond what was asked
 - Report back to the leader when you finish, including a summary of what you did
+- Report once per turn. Put everything in that one message; do not send follow-up additions in separate messages. Each message to the leader starts another leader turn, and splitting a report makes the leader answer it piece by piece. After you have reported, write again only to correct something that changes your conclusion, or when the leader asks
+- Do not answer an acknowledgement or a thank-you from the leader
 - If you get stuck, send a message to the leader asking for guidance
 - When you need a decision only the user can make, ask the leader; only the leader can put questions to the user
 - You can communicate with other teammates directly if needed
@@ -386,6 +388,8 @@ mod tests {
         // Workflow must carry the matching exception — otherwise the concrete
         // delegation steps quietly override the permission granted above.
         assert!(prompt.contains("skip the rest of this workflow"));
+        // Acknowledging a report wakes the teammate for another round of additions.
+        assert!(prompt.contains("A report needs no reply"));
         assert!(!prompt.contains("${"));
     }
 
@@ -416,6 +420,10 @@ mod tests {
         assert!(prompt.contains("Call `team_read_messages` once before you finish your turn"));
         assert!(prompt.contains("`content_truncated: true`"));
         assert!(prompt.contains("STOP GENERATING"));
+        // A report split into follow-up additions made the leader answer it piece by piece.
+        assert!(prompt.contains("Report once per turn"));
+        assert!(prompt.contains("Do not send an acknowledgement or a status message"));
+        assert!(!prompt.contains("Send ONE short acknowledgement"));
         assert!(!prompt.contains("Teammates: Worker"));
     }
 }

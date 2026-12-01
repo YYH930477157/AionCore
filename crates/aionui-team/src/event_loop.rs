@@ -390,6 +390,8 @@ async fn finalize_scheduler_turn(ctx: &AgentLoopContext) {
     // the settle enqueue below, so the lead selected for the settle signal
     // cannot be swapped out from under us between the two.
     let _routing = ctx.scheduler.lead_routing_read().await;
+    // A message to the lead that is still queued stands in for the idle row.
+    ctx.session.fold_idle_into_waiting_mail(&ctx.slot_id).await;
     match ctx.scheduler.finalize_turn_locked(&ctx.slot_id).await {
         Ok(Some(wake_target)) if wake_target != ctx.slot_id => {
             if let Err(error) = ctx
@@ -414,6 +416,8 @@ async fn finalize_scheduler_turn(ctx: &AgentLoopContext) {
             "scheduler turn finalization failed"
         ),
     }
+    // The lead's wake for this turn's messages was held until now.
+    ctx.session.release_deferred_lead_wake(&ctx.slot_id);
 }
 
 async fn finalize_failed_delivery(ctx: &AgentLoopContext, batch: &WorkBatch, failure: &BatchFailureResult) {
