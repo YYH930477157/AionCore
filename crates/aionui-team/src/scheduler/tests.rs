@@ -613,7 +613,14 @@ async fn a_report_to_the_lead_this_turn_replaces_the_idle_notification() {
     let mailbox = Arc::new(Mailbox::new(repo.clone()));
     let task_board = Arc::new(TaskBoard::new(repo));
     let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(RecordingBroadcaster::new());
-    let mgr = TeammateManager::new("t1".into(), "user-1".into(), &agents, mailbox.clone(), task_board, broadcaster);
+    let mgr = TeammateManager::new(
+        "t1".into(),
+        "user-1".into(),
+        &agents,
+        mailbox.clone(),
+        task_board,
+        broadcaster,
+    );
 
     mgr.set_status("worker-1", TeammateStatus::Working).await.unwrap();
     mgr.note_lead_report("worker-1");
@@ -631,7 +638,14 @@ async fn the_report_mark_covers_only_the_turn_it_was_sent_in() {
     let mailbox = Arc::new(Mailbox::new(repo.clone()));
     let task_board = Arc::new(TaskBoard::new(repo));
     let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(RecordingBroadcaster::new());
-    let mgr = TeammateManager::new("t1".into(), "user-1".into(), &agents, mailbox.clone(), task_board, broadcaster);
+    let mgr = TeammateManager::new(
+        "t1".into(),
+        "user-1".into(),
+        &agents,
+        mailbox.clone(),
+        task_board,
+        broadcaster,
+    );
 
     mgr.note_lead_report("worker-1");
     mgr.finalize_turn("worker-1").await.unwrap();
@@ -650,7 +664,14 @@ async fn a_message_long_before_the_turn_ends_still_sends_the_idle_notification()
     let mailbox = Arc::new(Mailbox::new(repo.clone()));
     let task_board = Arc::new(TaskBoard::new(repo));
     let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(RecordingBroadcaster::new());
-    let mgr = TeammateManager::new("t1".into(), "user-1".into(), &agents, mailbox.clone(), task_board, broadcaster);
+    let mgr = TeammateManager::new(
+        "t1".into(),
+        "user-1".into(),
+        &agents,
+        mailbox.clone(),
+        task_board,
+        broadcaster,
+    );
     let Some(long_ago) = Instant::now().checked_sub(super::REPORT_COVERS_IDLE_WINDOW + Duration::from_secs(1)) else {
         return; // clock too close to its origin to go back that far
     };
