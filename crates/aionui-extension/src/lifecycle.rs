@@ -167,13 +167,13 @@ pub fn needs_install_hook(current_version: &str, persisted_version: Option<&str>
 }
 
 #[cfg(test)]
-#[path = "lifecycle_fixture.rs"]
-mod fixture;
+#[path = "../tests/support/lifecycle_hook.rs"]
+mod test_support;
 
 #[cfg(test)]
 mod tests {
-    use super::fixture::write_script;
     use super::*;
+    use test_support::write_script;
 
     // -----------------------------------------------------------------------
     // needs_install_hook
@@ -269,25 +269,28 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(windows, ignore = "exercises POSIX shell hooks")]
     async fn test_execute_hook_success() {
         let dir = tempfile::tempdir().unwrap();
-        let hook = write_script(dir.path(), "hook.sh", "exit 0", "exit /b 0");
+        let hook = write_script(dir.path(), "hook", "exit 0", "exit /b 0");
+
         let result = execute_hook(dir.path(), &hook, HookKind::OnActivate, "test-ext").await;
+
         assert!(result.is_ok(), "{result:?}");
     }
 
     #[tokio::test]
-    #[cfg_attr(windows, ignore = "exercises POSIX shell hooks")]
     async fn test_execute_hook_nonzero_exit() {
         let dir = tempfile::tempdir().unwrap();
         let hook = write_script(
             dir.path(),
-            "fail.sh",
+            "fail",
             "echo 'something broke' >&2\nexit 1",
             "echo something broke 1>&2\nexit /b 1",
         );
+
         let result = execute_hook(dir.path(), &hook, HookKind::OnInstall, "test-ext").await;
+
+        assert!(result.is_err());
         match result.unwrap_err() {
             ExtensionError::HookFailed {
                 extension_name,
@@ -296,40 +299,44 @@ mod tests {
             } => {
                 assert_eq!(extension_name, "test-ext");
                 assert_eq!(hook, "onInstall");
-                assert!(reason.contains("something broke"), "{reason}");
+                assert!(reason.contains("something broke"));
             }
             other => panic!("expected HookFailed, got {other:?}"),
         }
     }
 
     #[tokio::test]
-    #[cfg_attr(windows, ignore = "exercises POSIX shell hooks")]
     async fn test_execute_hook_timeout() {
         let dir = tempfile::tempdir().unwrap();
-        let hook = write_script(dir.path(), "slow.sh", "exec sleep 60", ":wait\ngoto wait");
-        let mut command = CmdBuilder::clean_cli(dir.path().join(hook));
-        command.current_dir(dir.path());
-        let result = tokio::time::timeout(std::time::Duration::from_millis(200), command.output()).await;
-        assert!(result.is_err(), "should have timed out");
+        // Shell builtins keep the hook running without leaving a sleeping descendant.
+        let hook = write_script(dir.path(), "slow", "while :; do :; done", ":wait\ngoto wait");
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            execute_hook(dir.path(), &hook, HookKind::OnActivate, "test-ext"),
+        )
+        .await;
+
+        assert!(result.is_err(), "should have timed out, got {result:?}");
     }
 
     #[tokio::test]
-    #[cfg_attr(windows, ignore = "exercises POSIX shell hooks")]
     async fn test_execute_hook_working_directory() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new().prefix("lifecycle hook ").tempdir().unwrap();
         let marker = dir.path().join("cwd_marker.txt");
-        let hook = write_script(
-            dir.path(),
-            "check_cwd.sh",
-            "pwd > cwd_marker.txt",
-            "cd > cwd_marker.txt",
-        );
+        // Write cwd to a file so we can verify it
+        let hook = write_script(dir.path(), "check cwd", "pwd > cwd_marker.txt", "cd > cwd_marker.txt");
+
         let result = execute_hook(dir.path(), &hook, HookKind::OnActivate, "test-ext").await;
+
         assert!(result.is_ok(), "{result:?}");
         assert!(marker.exists());
         let cwd_content = std::fs::read_to_string(&marker).unwrap();
+        // The cwd written by the script should match the extension dir
+        // (may have symlink resolution differences, compare canonical)
         let expected = dir.path().canonicalize().unwrap();
-        let actual = Path::new(cwd_content.trim()).canonicalize().unwrap();
+        let actual_trimmed = cwd_content.trim();
+        let actual = Path::new(actual_trimmed).canonicalize().unwrap();
         assert_eq!(actual, expected);
     }
 }

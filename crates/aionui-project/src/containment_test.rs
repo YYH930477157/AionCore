@@ -1,8 +1,3 @@
-//! URI fixtures in this module are rooted at "/"; a Windows file URI needs a drive letter, so
-//! the module only runs on Unix. Windows path handling is exercised by the platform-agnostic
-//! file-URI tests elsewhere in the crate.
-#![cfg(unix)]
-
 use super::*;
 use crate::canonical::canonicalize;
 
@@ -20,13 +15,13 @@ fn root() -> Canonical {
 fn resolves_normal_child_path() {
     let r = resolve_relative(&root(), "src/main.rs", FileOp::Read).unwrap();
     assert_eq!(r.relative_path, "src/main.rs");
-    assert_eq!(r.resource_uri, format!("{ROOT_URI}/src/main.rs"));
-    let expected = if cfg!(windows) {
-        "C:/work/proj/src/main.rs"
+    let (expected_uri, expected_path) = if cfg!(windows) {
+        ("file:///C:/work/proj/src/main.rs", "C:/work/proj/src/main.rs")
     } else {
-        "/work/proj/src/main.rs"
+        ("file:///work/proj/src/main.rs", "/work/proj/src/main.rs")
     };
-    assert_eq!(r.absolute_path.unwrap(), std::path::Path::new(expected));
+    assert_eq!(r.resource_uri, expected_uri);
+    assert_eq!(r.absolute_path.unwrap(), PathBuf::from(expected_path));
 }
 
 #[test]
@@ -52,6 +47,15 @@ fn interior_dot_dot_that_stays_inside_is_ok() {
 fn absolute_path_is_rejected() {
     let err = resolve_relative(&root(), "/etc/passwd", FileOp::Read).unwrap_err();
     assert_eq!(err.code(), "invalid_relative_path");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_drive_and_unc_paths_are_rejected() {
+    for absolute in [r"C:\work\other", r"C:relative", r"\\server\share\other"] {
+        let err = resolve_relative(&root(), absolute, FileOp::Read).unwrap_err();
+        assert_eq!(err.code(), "invalid_relative_path", "path: {absolute}");
+    }
 }
 
 #[test]

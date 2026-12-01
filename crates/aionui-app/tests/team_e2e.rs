@@ -1,7 +1,8 @@
 mod common;
 
 use aionui_db::{IConversationRepository, MessagePageDirection, MessagePageParams};
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tower::ServiceExt;
@@ -526,6 +527,13 @@ async fn team_api_rejects_cross_user_access() {
         ),
         json_with_token(
             "POST",
+            &format!("/api/teams/{team_id}/lead"),
+            json!({ "slot_id": slot_id }),
+            &other_token,
+            &other_csrf,
+        ),
+        json_with_token(
+            "POST",
             &format!("/api/teams/{team_id}/agents/{slot_id}/context/reset"),
             json!({}),
             &other_token,
@@ -558,6 +566,53 @@ async fn team_api_rejects_cross_user_access() {
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
+}
+
+/// Lead reassignment: the new endpoint swaps roles, keeps the new lead first,
+/// and requires CSRF like every other mutating team route.
+#[tokio::test]
+async fn lead_reassignment_swaps_roles_and_requires_csrf() {
+    let (mut app, services) = build_app_with_mock_agents().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+    let data = create_team(&mut app, &services, &token, &csrf).await;
+    let team_id = data["id"].as_str().unwrap().to_owned();
+    let target_slot = data["assistants"][1]["slot_id"].as_str().unwrap().to_owned();
+
+    // CSRF: the mutating route rejects a request with no CSRF header/cookie.
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/teams/{team_id}/lead"))
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(
+            serde_json::to_vec(&json!({ "slot_id": target_slot })).unwrap(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], "CSRF_INVALID");
+
+    let req = json_with_token(
+        "POST",
+        &format!("/api/teams/{team_id}/lead"),
+        json!({ "slot_id": target_slot }),
+        &token,
+        &csrf,
+    );
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json = body_json(resp).await;
+    assert_eq!(
+        json["data"]["leader_assistant_id"].as_str(),
+        Some(target_slot.as_str()),
+        "the response must name the new lead"
+    );
+    assert_eq!(
+        json["data"]["assistants"][0]["slot_id"],
+        json["data"]["leader_assistant_id"]
+    );
+    assert_eq!(json["data"]["assistants"][0]["role"], "lead");
 }
 
 #[tokio::test]
@@ -1241,6 +1296,117 @@ async fn es1b_team_mcp_list_assistants_matches_assistant_projection() {
 
     let stop_req = delete_with_token(&format!("/api/teams/{team_id}/session"), &token, &csrf);
     let stop_resp = app.oneshot(stop_req).await.unwrap();
+    assert_eq!(stop_resp.status(), StatusCode::OK);
+}
+
+// ES-1b2: a custom ACP agent shares the `acp` backend label with the builtin
+// ACP rows, so Team transport must come from the member's own agent row. Its
+// handshake advertised MCP; the builtins' did not.
+#[tokio::test]
+async fn es1b2_custom_acp_member_uses_its_own_handshake_for_team_mcp() {
+    const CUSTOM_AGENT_ID: &str = "e2ecust1";
+    const CUSTOM_ASSISTANT_ID: &str = "team-e2e-custom-acp-assistant";
+    let (mut app, services) = build_app_with_mock_agents().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+    let pool = services.database.pool();
+
+    sqlx::query(
+        "UPDATE agent_metadata SET agent_capabilities = '{\"mcp_capabilities\":{}}' \
+         WHERE agent_source = 'builtin' AND agent_type = 'acp'",
+    )
+    .execute(pool)
+    .await
+    .expect("builtin ACP rows advertise no MCP");
+
+    let command = std::env::current_exe()
+        .expect("test executable path")
+        .to_string_lossy()
+        .to_string();
+    let source_info = json!({ "binary_name": command }).to_string();
+    sqlx::query(
+        "INSERT INTO agent_metadata \
+            (id, agent_id, user_id, icon, name, name_i18n, description, description_i18n, \
+             backend, agent_type, agent_source, agent_source_info, \
+             enabled, command, args, env, native_skills_dirs, skill_delivery, \
+             behavior_policy, yolo_id, agent_capabilities, auth_methods, config_options, \
+             available_modes, available_models, available_commands, sort_order, created_at, updated_at) \
+         SELECT lower(hex(randomblob(16))), ?, NULL, icon, 'Team E2E Custom ACP', NULL, description, NULL, \
+             NULL, 'acp', 'custom', ?, 1, ?, '[]', '[]', native_skills_dirs, skill_delivery, \
+             '{\"supports_team\":true}', yolo_id, ?, auth_methods, config_options, \
+             available_modes, available_models, available_commands, 1500, created_at, updated_at \
+         FROM agent_metadata WHERE agent_id = ?",
+    )
+    .bind(CUSTOM_AGENT_ID)
+    .bind(&source_info)
+    .bind(&command)
+    .bind(json!({ "mcp_capabilities": { "http": true, "sse": true } }).to_string())
+    .bind(DEFAULT_TEAM_AGENT_ID)
+    .execute(pool)
+    .await
+    .expect("seed custom ACP agent");
+    services
+        .agent_registry
+        .reload_one(CUSTOM_AGENT_ID)
+        .await
+        .expect("reload custom ACP agent");
+
+    let resp = app
+        .clone()
+        .oneshot(json_with_token(
+            "POST",
+            "/api/assistants",
+            json!({ "id": CUSTOM_ASSISTANT_ID, "name": "Custom ACP", "agent_id": CUSTOM_AGENT_ID }),
+            &token,
+            &csrf,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let member = |name: &str, role: &str| json!({ "name": name, "role": role, "model": "default", "assistant_id": CUSTOM_ASSISTANT_ID });
+    let resp = app
+        .clone()
+        .oneshot(json_with_token(
+            "POST",
+            "/api/teams",
+            json!({ "name": "Custom", "agents": [member("Lead", "lead"), member("Worker", "teammate")] }),
+            &token,
+            &csrf,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let data = body_json(resp).await["data"].clone();
+    let team_id = data["id"].as_str().unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(json_with_token(
+            "POST",
+            &format!("/api/teams/{team_id}/session"),
+            json!({}),
+            &token,
+            &csrf,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let lead = &data["assistants"][0];
+    let extra = conversation_extra(&services, lead["conversation_id"].as_str().unwrap()).await;
+    assert_eq!(extra["agent_id"], CUSTOM_AGENT_ID);
+    let mcp_config: TeamMcpStdioConfig = serde_json::from_value(extra["team_mcp_stdio_config"].clone())
+        .unwrap_or_else(|error| panic!("custom ACP lead must get the Team MCP transport ({error}): {extra}"));
+    assert_eq!(mcp_config.slot_id, lead["slot_id"].as_str().unwrap());
+
+    let stop_resp = app
+        .oneshot(delete_with_token(
+            &format!("/api/teams/{team_id}/session"),
+            &token,
+            &csrf,
+        ))
+        .await
+        .unwrap();
     assert_eq!(stop_resp.status(), StatusCode::OK);
 }
 

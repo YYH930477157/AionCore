@@ -88,6 +88,16 @@ pub struct CronAgentConfigWriteDto {
 pub enum CronJobPayloadDto {
     #[serde(rename = "message")]
     Message { text: String },
+    /// Native shell execution: `command` runs via the system shell with the
+    /// backend process as parent; no agent turn is started.
+    #[serde(rename = "shell")]
+    Shell {
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<i64>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -143,8 +153,16 @@ pub struct CronJobResponse {
 // D. Create / Update request DTOs
 // ---------------------------------------------------------------------------
 
+/// Create request for `POST /api/cron/jobs`.
+///
+/// Accepts both the legacy flat shape (`message` / `conversation_id` /
+/// `created_by` as top-level fields) and the nested shape returned by
+/// `GET /api/cron/jobs` (`target.payload` / `target.execution_mode`,
+/// `enabled`). Agents typically build a create body by mirroring the GET
+/// response, so the nested form must deserialize here. Unknown fields are
+/// ignored rather than rejected so a body that is valid for `PUT /{id}` also
+/// works for create; see issue iOfficeAI/AionUi#4042.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CreateCronJobRequest {
     pub name: String,
     #[serde(default)]
@@ -154,16 +172,40 @@ pub struct CreateCronJobRequest {
     pub prompt: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
-    pub conversation_id: String,
+    /// Nested message/shell/execution target, mirroring the GET response shape.
+    /// `target.payload` supplies the job message or shell command/options and
+    /// `target.execution_mode` supplies the execution mode when the
+    /// corresponding flat fields are absent.
+    #[serde(default)]
+    pub target: Option<CronJobTargetDto>,
+    /// Initial enabled state. Defaults to `true` to preserve prior behavior.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
     #[serde(default)]
     pub conversation_title: Option<String>,
-    pub created_by: String,
+    /// Defaults to `"agent"` when omitted (the CLI/agent create path).
+    #[serde(default)]
+    pub created_by: Option<String>,
     #[serde(default)]
     pub execution_mode: Option<String>,
     #[serde(default)]
     pub queue_enabled: bool,
     #[serde(default)]
     pub agent_config: Option<CronAgentConfigWriteDto>,
+    /// `"agent"` (default) starts an agent turn; `"shell"` runs
+    /// `message` as a native shell command without any model involvement.
+    #[serde(default)]
+    pub action: Option<String>,
+    /// Working directory for `action: "shell"`. Defaults to the bound
+    /// conversation's workspace when omitted.
+    #[serde(default)]
+    pub shell_workspace: Option<String>,
+    /// Timeout in ms for `action: "shell"`. Clamped to
+    /// `[1_000, 3_600_000]`; defaults to 600_000.
+    #[serde(default)]
+    pub shell_timeout_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,7 +234,7 @@ pub struct UpdateConversationCronRequest {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpdateCronJobRequest {
     #[serde(default)]
     pub name: Option<String>,
@@ -214,6 +256,15 @@ pub struct UpdateCronJobRequest {
     pub max_retries: Option<i64>,
     #[serde(default)]
     pub queue_enabled: Option<bool>,
+    /// Immutable after creation; requests carrying a different value are rejected.
+    #[serde(default)]
+    pub action: Option<String>,
+    /// Shell action only. `Some("")` clears the override.
+    #[serde(default)]
+    pub shell_workspace: Option<String>,
+    /// Shell action only.
+    #[serde(default)]
+    pub shell_timeout_ms: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -711,8 +762,8 @@ mod tests {
         let req: CreateCronJobRequest = serde_json::from_value(raw).unwrap();
         assert_eq!(req.name, "Daily task");
         assert_eq!(req.message.as_deref(), Some("Do the thing"));
-        assert_eq!(req.conversation_id, "conv_1");
-        assert_eq!(req.created_by, "user");
+        assert_eq!(req.conversation_id.as_deref(), Some("conv_1"));
+        assert_eq!(req.created_by.as_deref(), Some("user"));
         assert_eq!(req.execution_mode.as_deref(), Some("new_conversation"));
         assert!(req.agent_config.is_some());
     }
@@ -731,6 +782,46 @@ mod tests {
         assert!(req.prompt.is_none());
         assert!(req.execution_mode.is_none());
         assert!(req.agent_config.is_none());
+    }
+
+    /// The nested shape returned by `GET /api/cron/jobs` must also deserialize,
+    /// since agents build create bodies by mirroring it. Regression test for
+    /// iOfficeAI/AionUi#4042.
+    #[test]
+    fn create_request_nested_response_shape() {
+        let raw = json!({
+            "name": "probe",
+            "enabled": true,
+            "schedule": {"kind": "cron", "expr": "17 9 * * *", "tz": "Asia/Shanghai"},
+            "target": {
+                "payload": {"kind": "message", "text": "hi"},
+                "execution_mode": "new_conversation"
+            }
+        });
+        let req: CreateCronJobRequest = serde_json::from_value(raw).unwrap();
+        assert_eq!(req.name, "probe");
+        assert_eq!(req.enabled, Some(true));
+        let target = req.target.expect("target should deserialize");
+        assert_eq!(target.execution_mode.as_deref(), Some("new_conversation"));
+        assert_eq!(target.payload, CronJobPayloadDto::Message { text: "hi".to_owned() });
+        // Flat fields are absent in the nested shape.
+        assert!(req.message.is_none());
+        assert!(req.conversation_id.is_none());
+        assert!(req.created_by.is_none());
+    }
+
+    /// Unknown fields must be ignored rather than rejected with a 400, so a
+    /// body valid for `PUT /{id}` also works for create.
+    #[test]
+    fn create_request_ignores_unknown_fields() {
+        let raw = json!({
+            "name": "Ping",
+            "schedule": {"kind": "every", "every_ms": 60000},
+            "some_future_field": {"nested": true},
+            "metadata": {"agent_config": {"name": "Claude"}}
+        });
+        let req: CreateCronJobRequest = serde_json::from_value(raw).unwrap();
+        assert_eq!(req.name, "Ping");
     }
 
     #[test]
@@ -769,16 +860,21 @@ mod tests {
 
     #[test]
     fn create_request_missing_conversation_id() {
+        // conversation_id is optional: only required at the service layer for
+        // `existing` execution mode, not at deserialize time. See #4042.
         let raw = json!({
             "name": "X",
             "schedule": {"kind": "every", "every_ms": 1000},
             "created_by": "user"
         });
-        assert!(serde_json::from_value::<CreateCronJobRequest>(raw).is_err());
+        let req: CreateCronJobRequest = serde_json::from_value(raw).unwrap();
+        assert!(req.conversation_id.is_none());
     }
 
     #[test]
-    fn create_request_rejects_legacy_agent_type() {
+    fn create_request_ignores_legacy_agent_type() {
+        // Unknown / deprecated fields are ignored rather than rejected, so a
+        // body shaped like the GET response (or a PUT body) still deserializes.
         let raw = json!({
             "name": "X",
             "schedule": {"kind": "every", "every_ms": 1000},
@@ -786,18 +882,75 @@ mod tests {
             "agent_type": "acp",
             "created_by": "user"
         });
-        let err = serde_json::from_value::<CreateCronJobRequest>(raw).expect_err("legacy agent_type must be rejected");
-        assert!(err.to_string().contains("agent_type"));
+        let req: CreateCronJobRequest = serde_json::from_value(raw).unwrap();
+        assert_eq!(req.name, "X");
     }
 
     #[test]
     fn create_request_missing_created_by() {
+        // created_by is optional and defaults to "agent" in the service layer.
         let raw = json!({
             "name": "X",
             "schedule": {"kind": "every", "every_ms": 1000},
             "conversation_id": "c1",
         });
-        assert!(serde_json::from_value::<CreateCronJobRequest>(raw).is_err());
+        let req: CreateCronJobRequest = serde_json::from_value(raw).unwrap();
+        assert!(req.created_by.is_none());
+    }
+
+    #[test]
+    fn create_request_shell_action() {
+        let raw = json!({
+            "name": "Mirror repos",
+            "schedule": {"kind": "cron", "expr": "0 0 9 * * *", "tz": "UTC"},
+            "message": "gh repo fork owner/repo --clone",
+            "conversation_id": "conv_1",
+            "created_by": "user",
+            "action": "shell",
+            "shell_workspace": "/tmp/forks",
+            "shell_timeout_ms": 300000,
+        });
+        let req: CreateCronJobRequest = serde_json::from_value(raw).unwrap();
+        assert_eq!(req.action.as_deref(), Some("shell"));
+        assert_eq!(req.shell_workspace.as_deref(), Some("/tmp/forks"));
+        assert_eq!(req.shell_timeout_ms, Some(300000));
+    }
+
+    #[test]
+    fn create_request_action_defaults_to_agent() {
+        let raw = json!({
+            "name": "X",
+            "schedule": {"kind": "every", "every_ms": 1000},
+            "conversation_id": "c1",
+            "created_by": "user"
+        });
+        let req: CreateCronJobRequest = serde_json::from_value(raw).unwrap();
+        assert!(req.action.is_none());
+        assert!(req.shell_workspace.is_none());
+        assert!(req.shell_timeout_ms.is_none());
+    }
+
+    #[test]
+    fn create_request_ignores_unknown_action_field_neighbor() {
+        let raw = json!({
+            "name": "X",
+            "schedule": {"kind": "every", "every_ms": 1000},
+            "conversation_id": "c1",
+            "created_by": "user",
+            "shell_command": "echo hi",
+        });
+        let req: CreateCronJobRequest = serde_json::from_value(raw).unwrap();
+        assert_eq!(req.name, "X");
+        assert!(req.message.is_none());
+    }
+
+    #[test]
+    fn update_request_shell_fields() {
+        let raw = json!({"shell_timeout_ms": 1000, "shell_workspace": ""});
+        let req: UpdateCronJobRequest = serde_json::from_value(raw).unwrap();
+        assert_eq!(req.shell_timeout_ms, Some(1000));
+        assert_eq!(req.shell_workspace.as_deref(), Some(""));
+        assert!(req.action.is_none());
     }
 
     // -- E. UpdateCronJobRequest ----------------------------------------------
@@ -985,6 +1138,51 @@ mod tests {
     #[test]
     fn payload_message_roundtrip() {
         let p = CronJobPayloadDto::Message { text: "test".into() };
+        let json = serde_json::to_string(&p).unwrap();
+        let parsed: CronJobPayloadDto = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, p);
+    }
+
+    #[test]
+    fn payload_shell_serialize_minimal() {
+        let p = CronJobPayloadDto::Shell {
+            command: "gh repo fork owner/repo --clone".into(),
+            workspace: None,
+            timeout_ms: None,
+        };
+        let json = serde_json::to_value(&p).unwrap();
+        assert_eq!(json["kind"], "shell");
+        assert_eq!(json["command"], "gh repo fork owner/repo --clone");
+        assert!(json.get("workspace").is_none());
+        assert!(json.get("timeout_ms").is_none());
+    }
+
+    #[test]
+    fn payload_shell_deserialize_full() {
+        let raw = json!({
+            "kind": "shell",
+            "command": "git fetch --all",
+            "workspace": "/tmp/repos",
+            "timeout_ms": 30000,
+        });
+        let p: CronJobPayloadDto = serde_json::from_value(raw).unwrap();
+        assert_eq!(
+            p,
+            CronJobPayloadDto::Shell {
+                command: "git fetch --all".into(),
+                workspace: Some("/tmp/repos".into()),
+                timeout_ms: Some(30000),
+            }
+        );
+    }
+
+    #[test]
+    fn payload_shell_roundtrip() {
+        let p = CronJobPayloadDto::Shell {
+            command: "echo hi".into(),
+            workspace: Some("/ws".into()),
+            timeout_ms: Some(5000),
+        };
         let json = serde_json::to_string(&p).unwrap();
         let parsed: CronJobPayloadDto = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, p);

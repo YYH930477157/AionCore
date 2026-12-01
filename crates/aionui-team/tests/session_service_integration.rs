@@ -1047,6 +1047,19 @@ impl ITeamRepository for FullMockTeamRepo {
     async fn mark_read_batch(&self, user_id: &str, team_id: &str, ids: &[String]) -> Result<(), DbError> {
         self.inner.mark_read_batch(user_id, team_id, ids).await
     }
+    async fn apply_lead_handoff_mail(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        reroute_ids: &[String],
+        to_agent_id: &str,
+        inserts: &[aionui_db::models::MailboxMessageRow],
+        settle_ids: &[String],
+    ) -> Result<(), DbError> {
+        self.inner
+            .apply_lead_handoff_mail(user_id, team_id, reroute_ids, to_agent_id, inserts, settle_ids)
+            .await
+    }
     async fn get_history(
         &self,
         user_id: &str,
@@ -3130,7 +3143,6 @@ async fn create_team_side_branch_backfills_project_binding_when_injected() {
 }
 
 #[tokio::test]
-#[cfg_attr(windows, ignore = "POSIX path fixtures")]
 async fn create_team_without_workspace_uses_leader_auto_workspace_for_all_initial_agents() {
     let agent_metadata_repo: Arc<dyn IAgentMetadataRepository> = Arc::new(StubAgentMetadataRepo::empty());
     let (svc, _, conv_repo) =
@@ -3151,15 +3163,9 @@ async fn create_team_without_workspace_uses_leader_auto_workspace_for_all_initia
     let got = svc.get_team("user1", &created.id).await.unwrap();
     assert!(!got.workspace.trim().is_empty(), "teams.workspace must be set");
     assert!(
-        std::path::Path::new(&got.workspace)
-            .parent()
-            .unwrap()
-            .ends_with("conversations")
-            && std::path::Path::new(&got.workspace)
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("acp-temp-"),
+        std::path::Path::new(&got.workspace).ends_with(
+            std::path::Path::new("conversations").join(format!("acp-temp-{}", got.assistants[0].conversation_id))
+        ),
         "unexpected auto workspace: {}",
         got.workspace
     );
@@ -5536,7 +5542,6 @@ async fn add_agent_backfills_empty_team_workspace_from_leader_workspace() {
 }
 
 #[tokio::test]
-#[cfg_attr(windows, ignore = "POSIX path fixtures")]
 async fn add_agent_uses_team_temp_workspace_when_team_and_leader_workspaces_are_unusable() {
     let agent_metadata_repo: Arc<dyn IAgentMetadataRepository> = Arc::new(StubAgentMetadataRepo::empty());
     let (svc, team_repo, _, conv_repo) =
@@ -5648,7 +5653,6 @@ async fn add_agent_does_not_create_teammate_when_workspace_writeback_fails() {
 }
 
 #[tokio::test]
-#[cfg_attr(windows, ignore = "POSIX path fixtures")]
 async fn add_agent_continues_when_team_temp_leader_patch_fails() {
     let agent_metadata_repo: Arc<dyn IAgentMetadataRepository> = Arc::new(StubAgentMetadataRepo::empty());
     let (svc, team_repo, conversation_ports, conv_repo) =

@@ -2628,6 +2628,52 @@ mod tests {
         assert!(result.has_more);
     }
 
+    #[tokio::test]
+    async fn upsert_message_rejects_cross_conversation_id_collision() {
+        let (repo, _db) = setup().await;
+        let first_conversation = sample_conversation(SYSTEM_USER_ID);
+        let mut second_conversation = sample_conversation(SYSTEM_USER_ID);
+        second_conversation.updated_at = 1;
+        repo.create(&first_conversation).await.unwrap();
+        repo.create(&second_conversation).await.unwrap();
+
+        let mut first_message = sample_message(&first_conversation.id);
+        first_message.id = "shared-tool-call-id".to_string();
+        first_message.content = r#"{"name":"Glob","input":{"pattern":"*.rs"}}"#.to_string();
+        repo.upsert_message(SYSTEM_USER_ID, &first_message).await.unwrap();
+
+        let mut colliding_message = sample_message(&second_conversation.id);
+        colliding_message.id = first_message.id.clone();
+        colliding_message.content = r#"{"name":"Glob","input":{"pattern":"*.md"}}"#.to_string();
+        let error = repo
+            .upsert_message(SYSTEM_USER_ID, &colliding_message)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, DbError::Conflict(message) if message.contains("shared-tool-call-id")));
+        let persisted = repo
+            .get_message(SYSTEM_USER_ID, &first_conversation.id, &first_message.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.content, first_message.content);
+        assert!(
+            repo.get_message(SYSTEM_USER_ID, &second_conversation.id, &colliding_message.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            repo.get(SYSTEM_USER_ID, &second_conversation.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .updated_at,
+            second_conversation.updated_at,
+            "a rejected cross-conversation upsert must not bump conversation recency"
+        );
+    }
+
     // ── Filters tests ───────────────────────────────────────────────
 
     #[test]

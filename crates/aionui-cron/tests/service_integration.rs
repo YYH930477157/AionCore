@@ -1099,14 +1099,19 @@ async fn setup_with_assistant_repos() -> (
 
 fn make_create_req(name: &str, schedule: CronScheduleDto) -> CreateCronJobRequest {
     CreateCronJobRequest {
+        target: None,
+        enabled: None,
+        action: None,
+        shell_workspace: None,
+        shell_timeout_ms: None,
         name: name.into(),
         description: Some("test description".into()),
         schedule,
         prompt: None,
         message: Some("test message".into()),
-        conversation_id: "conv_1".into(),
+        conversation_id: Some("conv_1".to_string()),
         conversation_title: Some("Test Conv".into()),
-        created_by: "user".into(),
+        created_by: Some("user".to_string()),
         execution_mode: None,
         queue_enabled: false,
         agent_config: Some(aionui_api_types::CronAgentConfigWriteDto {
@@ -1125,6 +1130,9 @@ fn make_create_req(name: &str, schedule: CronScheduleDto) -> CreateCronJobReques
 fn make_cron_row_with_workspace(id: &str, user_id: &str, conversation_id: &str, workspace: &str) -> CronJobRow {
     let now = now_ms();
     CronJobRow {
+        action: "agent".into(),
+        shell_workspace: None,
+        shell_timeout_ms: None,
         id: id.into(),
         user_id: user_id.into(),
         name: id.into(),
@@ -1150,9 +1158,9 @@ fn make_cron_row_with_workspace(id: &str, user_id: &str, conversation_id: &str, 
             })
             .unwrap(),
         ),
-        conversation_id: conversation_id.into(),
+        conversation_id: conversation_id.to_string(),
         conversation_title: Some("Test Conv".into()),
-        created_by: "user".into(),
+        created_by: "user".to_string(),
         skill_content: None,
         description: None,
         created_at: now,
@@ -1554,6 +1562,9 @@ async fn list_jobs_allows_legacy_custom_agent_id_without_assistant_id() {
     let (svc, cron_repo, _) = setup().await;
     cron_repo
         .insert(&CronJobRow {
+            action: "agent".into(),
+            shell_workspace: None,
+            shell_timeout_ms: None,
             id: "cron_legacy_custom_agent".into(),
             user_id: "u1".into(),
             name: "Legacy custom agent job".into(),
@@ -1572,9 +1583,9 @@ async fn list_jobs_allows_legacy_custom_agent_id_without_assistant_id() {
                 })
                 .to_string(),
             ),
-            conversation_id: "conv_1".into(),
+            conversation_id: "conv_1".to_string(),
             conversation_title: None,
-            created_by: "user".into(),
+            created_by: "user".to_string(),
             skill_content: None,
             description: None,
             created_at: now_ms(),
@@ -1607,15 +1618,15 @@ async fn cj7_list_by_conversation() {
     let (svc, _, _) = setup().await;
 
     let mut req1 = make_create_req("Job A", every_60s());
-    req1.conversation_id = "conv_target".into();
+    req1.conversation_id = Some("conv_target".into());
     svc.add_job("u1", req1).await.unwrap();
 
     let mut req2 = make_create_req("Job B", every_60s());
-    req2.conversation_id = "conv_target".into();
+    req2.conversation_id = Some("conv_target".into());
     svc.add_job("u1", req2).await.unwrap();
 
     let mut req3 = make_create_req("Job C", every_60s());
-    req3.conversation_id = "conv_other".into();
+    req3.conversation_id = Some("conv_other".into());
     svc.add_job("u1", req3).await.unwrap();
 
     let query = ListCronJobsQuery {
@@ -1630,7 +1641,7 @@ async fn cj7b_add_job_binds_existing_conversation_to_job() {
     let (svc, _, _, conv_repo) = setup_with_conv_repo().await;
 
     let mut req = make_create_req("Bound Existing Conversation", every_60s());
-    req.conversation_id = "conv_existing_bind".into();
+    req.conversation_id = Some("conv_existing_bind".into());
 
     let job = svc.add_job("u1", req).await.unwrap();
 
@@ -1656,6 +1667,9 @@ async fn cj8_update_job() {
     bc.take_events();
 
     let req = UpdateCronJobRequest {
+        action: None,
+        shell_workspace: None,
+        shell_timeout_ms: None,
         name: Some("Updated Name".into()),
         description: Some("Updated description".into()),
         enabled: Some(false),
@@ -1691,6 +1705,9 @@ async fn update_existing_conversation_job_rejects_agent_config_changes() {
         .unwrap();
 
     let req = UpdateCronJobRequest {
+        action: None,
+        shell_workspace: None,
+        shell_timeout_ms: None,
         name: None,
         description: None,
         enabled: None,
@@ -1730,6 +1747,9 @@ async fn update_existing_conversation_job_rejects_agent_config_even_when_switchi
         .unwrap();
 
     let req = UpdateCronJobRequest {
+        action: None,
+        shell_workspace: None,
+        shell_timeout_ms: None,
         name: None,
         description: None,
         enabled: None,
@@ -1761,7 +1781,7 @@ async fn update_existing_conversation_job_rejects_agent_config_even_when_switchi
 async fn update_existing_job_to_new_conversation_keeps_owner_anchor() {
     let (svc, cron_repo, _, conv_repo) = setup_with_conv_repo().await;
     let mut create_req = make_create_req("Mode Switch Clears Binding", every_60s());
-    create_req.conversation_id = "conv_mode_switch".into();
+    create_req.conversation_id = Some("conv_mode_switch".into());
     create_req.execution_mode = Some("existing".into());
     let created = svc.add_job("u1", create_req).await.unwrap();
 
@@ -1775,6 +1795,9 @@ async fn update_existing_job_to_new_conversation_keeps_owner_anchor() {
             "u1",
             &created.id,
             UpdateCronJobRequest {
+                action: None,
+                shell_workspace: None,
+                shell_timeout_ms: None,
                 name: None,
                 description: None,
                 enabled: None,
@@ -1819,7 +1842,7 @@ async fn update_existing_job_to_new_conversation_clears_previous_auto_workspace(
     );
 
     let mut create_req = make_create_req("Mode Switch Clears Workspace", every_60s());
-    create_req.conversation_id = conversation_id.clone();
+    create_req.conversation_id = Some(conversation_id.clone());
     create_req.execution_mode = Some("existing".into());
     create_req.agent_config.as_mut().unwrap().workspace = Some(auto_workspace);
     let created = svc.add_job("u1", create_req).await.unwrap();
@@ -1836,6 +1859,9 @@ async fn update_existing_job_to_new_conversation_clears_previous_auto_workspace(
         "u1",
         &created.id,
         UpdateCronJobRequest {
+            action: None,
+            shell_workspace: None,
+            shell_timeout_ms: None,
             name: None,
             description: None,
             enabled: None,
@@ -1872,7 +1898,7 @@ async fn update_existing_job_to_new_conversation_preserves_custom_workspace() {
     );
 
     let mut create_req = make_create_req("Mode Switch Preserves Workspace", every_60s());
-    create_req.conversation_id = conversation_id.clone();
+    create_req.conversation_id = Some(conversation_id.clone());
     create_req.execution_mode = Some("existing".into());
     create_req.agent_config.as_mut().unwrap().workspace = Some(custom_workspace.clone());
     let created = svc.add_job("u1", create_req).await.unwrap();
@@ -1881,6 +1907,9 @@ async fn update_existing_job_to_new_conversation_preserves_custom_workspace() {
         "u1",
         &created.id,
         UpdateCronJobRequest {
+            action: None,
+            shell_workspace: None,
+            shell_timeout_ms: None,
             name: None,
             description: None,
             enabled: None,
@@ -1905,7 +1934,7 @@ async fn update_existing_job_to_new_conversation_preserves_custom_workspace() {
 async fn update_team_conversation_job_rejects_execution_mode_change() {
     let (svc, _, _, conv_repo) = setup_with_conv_repo().await;
     let mut create_req = make_create_req("Team Cron Mode Lock", every_60s());
-    create_req.conversation_id = "conv_team_cron".into();
+    create_req.conversation_id = Some("conv_team_cron".into());
     conv_repo.set_conversation_extra(
         "conv_team_cron",
         serde_json::json!({
@@ -1916,6 +1945,9 @@ async fn update_team_conversation_job_rejects_execution_mode_change() {
     let created = svc.add_job("u1", create_req).await.unwrap();
 
     let req = UpdateCronJobRequest {
+        action: None,
+        shell_workspace: None,
+        shell_timeout_ms: None,
         name: None,
         description: None,
         enabled: None,
@@ -1941,6 +1973,9 @@ async fn update_job_strips_legacy_agent_ids_when_assistant_id_present() {
     let created = svc.add_job("u1", create_req).await.unwrap();
 
     let req = UpdateCronJobRequest {
+        action: None,
+        shell_workspace: None,
+        shell_timeout_ms: None,
         name: None,
         description: None,
         enabled: None,
@@ -1978,6 +2013,9 @@ async fn update_job_rejects_when_assistant_id_cannot_resolve() {
     let created = svc.add_job("u1", create_req).await.unwrap();
 
     let req = UpdateCronJobRequest {
+        action: None,
+        shell_workspace: None,
+        shell_timeout_ms: None,
         name: None,
         description: None,
         enabled: None,
@@ -2022,6 +2060,9 @@ async fn cj9_update_schedule_type() {
         .unwrap();
 
     let req = UpdateCronJobRequest {
+        action: None,
+        shell_workspace: None,
+        shell_timeout_ms: None,
         name: None,
         description: None,
         enabled: None,
@@ -2048,6 +2089,9 @@ async fn cj9_update_schedule_type() {
 async fn cj10_update_nonexistent() {
     let (svc, _, _) = setup().await;
     let req = UpdateCronJobRequest {
+        action: None,
+        shell_workspace: None,
+        shell_timeout_ms: None,
         name: Some("x".into()),
         description: None,
         enabled: None,
@@ -2122,7 +2166,7 @@ async fn sk1_1_save_skill_marks_related_skill_suggest_artifacts_saved() {
 
     conv_repo.upsert_artifact_row(aionui_db::ConversationArtifactRow {
         id: format!("conv_1:skill_suggest:{}", job.id),
-        conversation_id: "conv_1".into(),
+        conversation_id: "conv_1".to_string(),
         cron_job_id: Some(job.id.clone()),
         kind: "skill_suggest".into(),
         status: "active".into(),
@@ -2524,7 +2568,7 @@ async fn oc1_rejects_lazy_existing_jobs() {
     let (svc, _repo, _) = setup().await;
 
     let mut req = make_create_req("Lazy Existing", every_60s());
-    req.conversation_id = "".into();
+    req.conversation_id = Some("".into());
     req.execution_mode = Some("existing".into());
     let err = svc.add_job("u1", req).await.unwrap_err();
     assert!(matches!(err, aionui_cron::error::CronError::Conversation(_)));
@@ -2535,14 +2579,14 @@ async fn oc1b_allows_new_conversation_jobs_without_owner_anchor() {
     let (svc, _repo, _) = setup().await;
 
     let mut empty_req = make_create_req("New-conv empty", every_60s());
-    empty_req.conversation_id = "".into();
+    empty_req.conversation_id = Some("".into());
     empty_req.execution_mode = Some("new_conversation".into());
     let empty_job = svc.add_job("u1", empty_req).await.unwrap();
     assert_eq!(empty_job.user_id, "u1");
     assert_eq!(empty_job.conversation_id, "");
 
     let mut stale_req = make_create_req("New-conv with stale id", every_60s());
-    stale_req.conversation_id = "missing-conv-that-no-longer-exists".into();
+    stale_req.conversation_id = Some("missing-conv-that-no-longer-exists".into());
     stale_req.execution_mode = Some("new_conversation".into());
     let stale_job = svc.add_job("u1", stale_req).await.unwrap();
     assert_eq!(stale_job.user_id, "u1");
@@ -2554,7 +2598,7 @@ async fn oc2_rejects_existing_jobs_with_missing_conversation() {
     let (svc, _repo, _) = setup().await;
 
     let mut missing_req = make_create_req("Missing Conversation", every_60s());
-    missing_req.conversation_id = "missing-conv-1".into();
+    missing_req.conversation_id = Some("missing-conv-1".into());
     let err = svc.add_job("u1", missing_req).await.unwrap_err();
     assert!(matches!(err, aionui_cron::error::CronError::Conversation(_)));
 }
@@ -2592,7 +2636,7 @@ async fn oc2b_rejects_existing_jobs_with_cross_user_conversation_code() {
         .unwrap();
 
     let mut req = make_create_req("Cross User Conversation", every_60s());
-    req.conversation_id = "conv_user_b".into();
+    req.conversation_id = Some("conv_user_b".into());
 
     let err = svc.add_job("u1", req).await.unwrap_err();
     assert!(matches!(
@@ -2607,7 +2651,7 @@ async fn existing_job_with_missing_conversation_is_rejected() {
     let (svc, _repo, _bc, _conv_repo) = setup_with_conv_repo().await;
 
     let mut req = make_create_req("Missing Existing RunNow", every_60s());
-    req.conversation_id = "missing-conv-run-now".into();
+    req.conversation_id = Some("missing-conv-run-now".into());
     req.execution_mode = Some("existing".into());
     let err = svc.add_job("u1", req).await.unwrap_err();
     assert!(matches!(err, aionui_cron::error::CronError::Conversation(_)));
@@ -2618,7 +2662,7 @@ async fn run_now_on_running_existing_conversation_returns_active_conversation_wi
     let (svc, cron_repo, bc, _conv_repo, conv_service) = setup_with_conv_runtime().await;
 
     let mut req = make_create_req("Running Existing RunNow", every_60s());
-    req.conversation_id = "conv-running-run-now".into();
+    req.conversation_id = Some("conv-running-run-now".into());
     req.execution_mode = Some("existing".into());
     let job = svc.add_job("u1", req).await.unwrap();
     bc.take_events();
@@ -3214,6 +3258,9 @@ async fn update_max_retries() {
     assert_eq!(job.max_retries, 3);
 
     let req = UpdateCronJobRequest {
+        action: None,
+        shell_workspace: None,
+        shell_timeout_ms: None,
         name: None,
         description: None,
         enabled: None,
@@ -3245,6 +3292,9 @@ async fn create_and_update_queue_enabled() {
             UpdateCronJobRequest {
                 queue_enabled: Some(false),
                 ..UpdateCronJobRequest {
+                    action: None,
+                    shell_workspace: None,
+                    shell_timeout_ms: None,
                     name: None,
                     description: None,
                     enabled: None,
@@ -3359,15 +3409,15 @@ async fn cd1_delete_by_conversation_preserves_jobs() {
     let (svc, _repo, bc) = setup().await;
 
     let mut req_a = make_create_req("Cascade A", every_60s());
-    req_a.conversation_id = "conv_cascade".into();
+    req_a.conversation_id = Some("conv_cascade".into());
     let job_a = svc.add_job("u1", req_a).await.unwrap();
 
     let mut req_b = make_create_req("Cascade B", every_60s());
-    req_b.conversation_id = "conv_cascade".into();
+    req_b.conversation_id = Some("conv_cascade".into());
     let job_b = svc.add_job("u1", req_b).await.unwrap();
 
     let mut req_c = make_create_req("Unrelated", every_60s());
-    req_c.conversation_id = "conv_other".into();
+    req_c.conversation_id = Some("conv_other".into());
     let _job_c = svc.add_job("u1", req_c).await.unwrap();
 
     bc.take_events();
@@ -3417,7 +3467,7 @@ async fn cd3_on_conversation_delete_trait_preserves_jobs() {
     let (svc, _repo, bc) = setup().await;
 
     let mut req = make_create_req("Trait Cascade", every_60s());
-    req.conversation_id = "conv_trait_del".into();
+    req.conversation_id = Some("conv_trait_del".into());
     let job = svc.add_job("u1", req).await.unwrap();
     bc.take_events();
 
@@ -3448,7 +3498,7 @@ async fn cd3b_on_conversation_delete_clears_deleted_workspace_from_jobs() {
     );
 
     let mut req = make_create_req("Clears Deleted Workspace", every_60s());
-    req.conversation_id = conversation_id.clone();
+    req.conversation_id = Some(conversation_id.clone());
     req.agent_config.as_mut().unwrap().workspace = Some(deleted_workspace);
     let job = svc.add_job("u1", req).await.unwrap();
     bc.take_events();
@@ -3561,7 +3611,7 @@ async fn cd3c_on_conversation_delete_preserves_custom_workspace_on_jobs() {
     );
 
     let mut req = make_create_req("Preserves Custom Workspace", every_60s());
-    req.conversation_id = conversation_id.clone();
+    req.conversation_id = Some(conversation_id.clone());
     req.agent_config.as_mut().unwrap().workspace = Some(custom_workspace.clone());
     let job = svc.add_job("u1", req).await.unwrap();
     bc.take_events();
@@ -3583,12 +3633,12 @@ async fn cd4_on_conversation_delete_preserves_all_cron_jobs() {
     let (svc, _repo, bc) = setup().await;
 
     let mut new_conversation_req = make_create_req("Generated Run History", every_60s());
-    new_conversation_req.conversation_id = "conv_generated_run".into();
+    new_conversation_req.conversation_id = Some("conv_generated_run".into());
     new_conversation_req.execution_mode = Some("new_conversation".into());
     let new_conversation_job = svc.add_job("u1", new_conversation_req).await.unwrap();
 
     let mut existing_req = make_create_req("Existing Bound Job", every_60s());
-    existing_req.conversation_id = "conv_generated_run".into();
+    existing_req.conversation_id = Some("conv_generated_run".into());
     existing_req.execution_mode = Some("existing".into());
     let existing_job = svc.add_job("u1", existing_req).await.unwrap();
 
@@ -3608,4 +3658,273 @@ async fn cd4_on_conversation_delete_preserves_all_cron_jobs() {
     let events = bc.take_events();
     let removed_events: Vec<_> = events.iter().filter(|e| e.name == "cron.job-removed").collect();
     assert!(removed_events.is_empty());
+}
+
+// ── Shell action jobs ────────────────────────────────────────────────
+
+impl StubConvRepo {
+    fn inserted_messages(&self) -> Vec<MessageRow> {
+        self.messages.lock().unwrap().clone()
+    }
+}
+
+fn shell_create_req(name: &str, command: &str) -> CreateCronJobRequest {
+    let mut req = make_create_req(name, every_60s());
+    req.message = Some(command.to_owned());
+    req.action = Some("shell".into());
+    req.agent_config = None;
+    req
+}
+
+#[tokio::test]
+async fn create_shell_job_persists_and_reports_shell_agent_type() {
+    let (svc, _repo, _bc) = setup().await;
+
+    let job = svc
+        .add_job("u1", shell_create_req("Mirror repos", "echo shell-cron-ok"))
+        .await
+        .unwrap();
+
+    let loaded = svc.get_job("u1", &job.id).await.unwrap();
+    assert_eq!(loaded.agent_type, "shell");
+
+    let resp = CronService::to_response(&loaded);
+    assert_eq!(
+        resp.target.payload,
+        aionui_api_types::CronJobPayloadDto::Shell {
+            command: "echo shell-cron-ok".into(),
+            workspace: None,
+            timeout_ms: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn create_shell_job_rejects_empty_command() {
+    let (svc, _repo, _bc) = setup().await;
+
+    let err = svc
+        .add_job("u1", shell_create_req("Empty command", "   \n\t "))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("non-empty command"), "got: {err}");
+}
+
+#[tokio::test]
+async fn create_shell_job_rejects_new_conversation_mode() {
+    let (svc, _repo, _bc) = setup().await;
+
+    let mut req = shell_create_req("Shell new conversation", "echo hi");
+    req.execution_mode = Some("new_conversation".into());
+    let err = svc.add_job("u1", req).await.unwrap_err();
+    assert!(err.to_string().contains("'existing'"), "got: {err}");
+}
+
+#[tokio::test]
+async fn create_shell_job_rejects_agent_config() {
+    let (svc, _repo, _bc) = setup().await;
+
+    let mut req = shell_create_req("Shell with agent", "echo hi");
+    req.agent_config = Some(aionui_api_types::CronAgentConfigWriteDto {
+        name: "Claude".into(),
+        cli_path: None,
+        assistant_id: Some("assistant-default".into()),
+        mode: None,
+        model_id: None,
+        model: None,
+        config_options: None,
+        workspace: None,
+    });
+    let err = svc.add_job("u1", req).await.unwrap_err();
+    assert!(err.to_string().contains("agent_config"), "got: {err}");
+}
+
+#[tokio::test]
+async fn create_shell_job_rejects_out_of_range_timeout() {
+    let (svc, _repo, _bc) = setup().await;
+
+    let mut req = shell_create_req("Shell bad timeout", "echo hi");
+    req.shell_timeout_ms = Some(0);
+    let err = svc.add_job("u1", req).await.unwrap_err();
+    assert!(err.to_string().contains("shell_timeout_ms"), "got: {err}");
+}
+
+#[tokio::test]
+async fn update_shell_job_rejects_action_change() {
+    let (svc, _repo, _bc) = setup().await;
+    let job = svc
+        .add_job("u1", shell_create_req("Shell job", "echo hi"))
+        .await
+        .unwrap();
+
+    let err = svc
+        .update_job(
+            "u1",
+            &job.id,
+            UpdateCronJobRequest {
+                action: Some("agent".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("cannot be changed"), "got: {err}");
+}
+
+#[tokio::test]
+async fn update_shell_job_updates_workspace_and_timeout() {
+    let (svc, _repo, _bc) = setup().await;
+    let job = svc
+        .add_job("u1", shell_create_req("Shell job", "echo hi"))
+        .await
+        .unwrap();
+
+    let updated = svc
+        .update_job(
+            "u1",
+            &job.id,
+            UpdateCronJobRequest {
+                shell_workspace: Some("/tmp".into()),
+                shell_timeout_ms: Some(60_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.shell_workspace.as_deref(), Some("/tmp"));
+    assert_eq!(updated.shell_timeout_ms, Some(60_000));
+
+    let cleared = svc
+        .update_job(
+            "u1",
+            &job.id,
+            UpdateCronJobRequest {
+                shell_workspace: Some("   ".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared.shell_workspace, None);
+}
+
+#[tokio::test]
+async fn agent_jobs_reject_shell_fields() {
+    let (svc, _repo, _bc) = setup().await;
+    let job = svc
+        .add_job("u1", make_create_req("Agent job", every_60s()))
+        .await
+        .unwrap();
+
+    let err = svc
+        .update_job(
+            "u1",
+            &job.id,
+            UpdateCronJobRequest {
+                shell_timeout_ms: Some(60_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("only apply to shell action jobs"),
+        "got: {err}"
+    );
+}
+
+async fn wait_for_last_status(svc: &CronService, job_id: &str, expected: &str) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(10);
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("timed out waiting for last_status == {expected}"));
+        }
+        let job = svc.get_job("u1", job_id).await.map_err(|e| e.to_string())?;
+        if job.last_status.map(|status| status.as_str()) == Some(expected) {
+            return Ok(());
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn run_now_shell_job_executes_and_persists_result_tips() {
+    let (svc, _repo, bc, conv_repo) = setup_with_conv_repo().await;
+
+    let job = svc
+        .add_job("u1", shell_create_req("Shell run now", "echo shell-cron-run-now-ok"))
+        .await
+        .unwrap();
+    bc.take_events();
+
+    let response = svc.run_now("u1", &job.id).await.unwrap();
+    assert_eq!(response.conversation_id, "conv_1");
+
+    wait_for_last_status(&svc, &job.id, "ok")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    let messages = conv_repo.inserted_messages();
+    let tip = messages
+        .iter()
+        .find(|m| m.r#type == "tips" && m.content.contains("shell-cron-run-now-ok"))
+        .expect("shell result tips message should be persisted");
+    assert!(tip.content.contains("exit 0"), "got: {}", tip.content);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_now_shell_job_reports_failure_status() {
+    let (svc, _repo, _bc, conv_repo) = setup_with_conv_repo().await;
+
+    let job = svc
+        .add_job("u1", shell_create_req("Shell failing", "echo boom >&2; exit 7"))
+        .await
+        .unwrap();
+
+    svc.run_now("u1", &job.id).await.unwrap();
+    wait_for_last_status(&svc, &job.id, "error")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    let messages = conv_repo.inserted_messages();
+    let tip = messages
+        .iter()
+        .find(|m| m.r#type == "tips" && m.content.contains("boom"))
+        .expect("stderr tail should be reported in the tips message");
+    assert!(tip.content.contains("exit code 7"), "got: {}", tip.content);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_now_shell_job_times_out_and_is_killed() {
+    let (svc, _repo, _bc, _conv_repo) = setup_with_conv_repo().await;
+
+    let mut req = shell_create_req("Shell timeout", "sleep 30");
+    req.shell_timeout_ms = Some(1_000);
+    let job = svc.add_job("u1", req).await.unwrap();
+
+    svc.run_now("u1", &job.id).await.unwrap();
+    wait_for_last_status(&svc, &job.id, "error")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    let loaded = svc.get_job("u1", &job.id).await.unwrap();
+    assert!(loaded.last_error.as_deref().unwrap_or_default().contains("timed out"));
+}
+
+#[tokio::test]
+async fn run_now_shell_job_with_missing_workspace_fails() {
+    let (svc, _repo, _bc, _conv_repo) = setup_with_conv_repo().await;
+
+    let mut req = shell_create_req("Shell bad workspace", "echo hi");
+    req.shell_workspace = Some("/nonexistent/aionui-shell-cron-test".into());
+    let job = svc.add_job("u1", req).await.unwrap();
+
+    svc.run_now("u1", &job.id).await.unwrap();
+    wait_for_last_status(&svc, &job.id, "error")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let loaded = svc.get_job("u1", &job.id).await.unwrap();
+    assert!(loaded.last_error.as_deref().unwrap_or_default().contains("unavailable"));
 }

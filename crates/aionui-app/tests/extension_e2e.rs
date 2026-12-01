@@ -1366,7 +1366,6 @@ async fn skill_import_returns_specific_code_for_oversized_file() {
 }
 
 #[tokio::test]
-#[cfg_attr(windows, ignore = "POSIX path fixtures")]
 async fn skill_batch_import_reports_partial_failures_without_rolling_back_successes() {
     let tmp = TempDir::new().unwrap();
     let (mut app, services, paths) = build_app_with_skill_paths(tmp.path()).await;
@@ -1430,10 +1429,14 @@ async fn skill_batch_import_reports_partial_failures_without_rolling_back_succes
         .await
         .unwrap()
         .expect("imported skill row should exist for the importing user");
-    assert!(
-        std::path::Path::new(&alpha_row.path).starts_with(paths.user_skills_dir.join("users")),
-        "import must use user-scoped storage: {}",
-        alpha_row.path
+    assert_eq!(
+        std::path::Path::new(&alpha_row.path),
+        paths
+            .user_skills_dir
+            .join("users")
+            .join(aionui_common::user_dir_name(&user.id).unwrap())
+            .join("sample-alpha"),
+        "import must use the importing user's scoped storage"
     );
     assert!(std::path::Path::new(&alpha_row.path).join("SKILL.md").exists());
     assert!(!paths.user_skills_dir.join("sample-alpha").exists());

@@ -138,9 +138,7 @@ impl ShellService {
 
 fn validate_file_exists(file_path: &str) -> Result<std::path::PathBuf, ShellError> {
     let path = Path::new(file_path);
-    let canonical = path
-        .canonicalize()
-        .map_err(|_| ShellError::FileNotFound(file_path.to_owned()))?;
+    let canonical = dunce::canonicalize(path).map_err(|_| ShellError::FileNotFound(file_path.to_owned()))?;
     if !canonical.is_file() {
         return Err(ShellError::FileNotFound(file_path.to_owned()));
     }
@@ -149,9 +147,7 @@ fn validate_file_exists(file_path: &str) -> Result<std::path::PathBuf, ShellErro
 
 fn validate_path_exists(file_path: &str) -> Result<std::path::PathBuf, ShellError> {
     let path = Path::new(file_path);
-    let canonical = path
-        .canonicalize()
-        .map_err(|_| ShellError::FileNotFound(file_path.to_owned()))?;
+    let canonical = dunce::canonicalize(path).map_err(|_| ShellError::FileNotFound(file_path.to_owned()))?;
     if !canonical.exists() {
         return Err(ShellError::FileNotFound(file_path.to_owned()));
     }
@@ -160,9 +156,7 @@ fn validate_path_exists(file_path: &str) -> Result<std::path::PathBuf, ShellErro
 
 fn validate_directory_exists(dir_path: &str) -> Result<std::path::PathBuf, ShellError> {
     let path = Path::new(dir_path);
-    let canonical = path
-        .canonicalize()
-        .map_err(|_| ShellError::DirectoryNotFound(dir_path.to_owned()))?;
+    let canonical = dunce::canonicalize(path).map_err(|_| ShellError::DirectoryNotFound(dir_path.to_owned()))?;
     if !canonical.is_dir() {
         return Err(ShellError::DirectoryNotFound(dir_path.to_owned()));
     }
@@ -170,7 +164,14 @@ fn validate_directory_exists(dir_path: &str) -> Result<std::path::PathBuf, Shell
 }
 
 fn build_windows_terminal_command(path: &str) -> String {
-    format!(r#"pushd "{path}""#)
+    let sanitized = if let Some(stripped) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{stripped}")
+    } else if let Some(stripped) = path.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        path.to_string()
+    };
+    format!(r#"pushd "{sanitized}""#)
 }
 
 /// Build the `(program, args)` used to reveal `path` in the Linux file manager.
@@ -370,50 +371,61 @@ mod tests {
 
     #[test]
     fn linux_show_item_uses_filemanager1_when_gdbus_available() {
-        let path = Path::new("/home/user/Downloads/AionUi.deb");
-        let (program, args) = linux_show_item_command(path, true);
+        // The Linux command builder can be tested on every host, but URL path
+        // conversion still requires that host's absolute filesystem syntax.
+        let (path, expected_uri_arg) = if cfg!(windows) {
+            (
+                "C:/home/user/Downloads/AionUi.deb",
+                "['file:///C:/home/user/Downloads/AionUi.deb']",
+            )
+        } else {
+            (
+                "/home/user/Downloads/AionUi.deb",
+                "['file:///home/user/Downloads/AionUi.deb']",
+            )
+        };
+        let (program, args) = linux_show_item_command(Path::new(path), true);
         assert_eq!(program, "gdbus");
         assert_eq!(args[0], "call");
         assert!(args.iter().any(|a| a == "org.freedesktop.FileManager1"));
         assert!(args.iter().any(|a| a == "org.freedesktop.FileManager1.ShowItems"));
         // The file URI must target the file itself (so it gets highlighted),
         // not the parent directory, wrapped as a GVariant array literal.
-        assert!(args.contains(&"['file:///home/user/Downloads/AionUi.deb']".to_owned()));
+        assert_eq!(args[8], expected_uri_arg);
         // Trailing empty startup-id GVariant string.
         assert_eq!(args.last().unwrap(), "");
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "Linux-only behaviour")]
     fn linux_show_item_percent_encodes_spaces_in_uri() {
-        let path = Path::new(if cfg!(windows) {
-            "C:/home/user/My Downloads/AionUi.deb"
+        let (path, expected_uri_arg) = if cfg!(windows) {
+            (
+                "C:/home/user/My Downloads/AionUi.deb",
+                "['file:///C:/home/user/My%20Downloads/AionUi.deb']",
+            )
         } else {
-            "/home/user/My Downloads/AionUi.deb"
-        });
-        let (program, args) = linux_show_item_command(path, true);
+            (
+                "/home/user/My Downloads/AionUi.deb",
+                "['file:///home/user/My%20Downloads/AionUi.deb']",
+            )
+        };
+        let (program, args) = linux_show_item_command(Path::new(path), true);
         assert_eq!(program, "gdbus");
-        assert!(
-            args.contains(
-                &if cfg!(windows) {
-                    "['file:///C:/home/user/My%20Downloads/AionUi.deb']"
-                } else {
-                    "['file:///home/user/My%20Downloads/AionUi.deb']"
-                }
-                .to_owned()
-            ),
-            "space must be percent-encoded, got: {args:?}"
-        );
+        assert_eq!(args[8], expected_uri_arg, "space must be percent-encoded");
     }
 
     #[test]
     fn linux_show_item_falls_back_to_parent_dir_without_gdbus() {
-        let path = Path::new("/home/user/Downloads/AionUi.deb");
-        let (program, args) = linux_show_item_command(path, false);
+        let (path, expected_parent) = if cfg!(windows) {
+            ("C:/home/user/Downloads/AionUi.deb", "C:/home/user/Downloads")
+        } else {
+            ("/home/user/Downloads/AionUi.deb", "/home/user/Downloads")
+        };
+        let (program, args) = linux_show_item_command(Path::new(path), false);
         assert_eq!(program, "xdg-open");
         // Fallback opens the parent directory, never the file (whose MIME
         // handler may be a text editor) — that was the original bug.
-        assert_eq!(args, vec!["/home/user/Downloads".to_owned()]);
+        assert_eq!(args, vec![expected_parent.to_owned()]);
     }
 
     #[tokio::test]
@@ -459,5 +471,14 @@ mod tests {
     fn build_windows_terminal_command_supports_unc_paths() {
         let command = build_windows_terminal_command(r#"\\server\share\My Project"#);
         assert_eq!(command, r#"pushd "\\server\share\My Project""#);
+    }
+
+    #[test]
+    fn build_windows_terminal_command_strips_verbatim_unc_prefix() {
+        let command = build_windows_terminal_command(r#"\\?\D:\My Project"#);
+        assert_eq!(command, r#"pushd "D:\My Project""#);
+
+        let unc_command = build_windows_terminal_command(r#"\\?\UNC\server\share\My Project"#);
+        assert_eq!(unc_command, r#"pushd "\\server\share\My Project""#);
     }
 }

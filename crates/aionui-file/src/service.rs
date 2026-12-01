@@ -19,12 +19,6 @@ use crate::types::{
     ContentUpdateEvent, ContentUpdateOperation, CopyResult, DirOrFile, FileMetadata, WorkspaceFlatFile,
 };
 
-/// Repository-relative paths cross the wire with `/` separators on every platform: a Windows
-/// client must not have to compare `src\\main.rs` against `src/main.rs`.
-fn relative_slash(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
-}
-
 /// Maximum number of files returned by `list_workspace_files`.
 const MAX_WORKSPACE_FILES: usize = 20_000;
 
@@ -130,6 +124,19 @@ impl FileService {
     }
 }
 
+/// Serialize workspace-relative API paths consistently across host platforms.
+/// Backslashes are valid filename characters on Unix, so only convert Windows separators.
+fn relative_api_path(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        path.to_string_lossy().replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
+
 /// Synchronous directory tree builder (runs in blocking thread pool).
 fn build_dir_tree_sync(dir: &Path, root: &Path) -> Result<Vec<DirOrFile>, FileError> {
     let entries = std::fs::read_dir(dir)
@@ -148,7 +155,7 @@ fn build_dir_tree_sync(dir: &Path, root: &Path) -> Result<Vec<DirOrFile>, FileEr
         let name = entry.file_name().to_string_lossy().into_owned();
 
         let full_path = strip_verbatim_prefix(&path.to_string_lossy());
-        let relative_path = relative_slash(path.strip_prefix(root).unwrap_or(&path));
+        let relative_path = relative_api_path(path.strip_prefix(root).unwrap_or(&path));
 
         let is_dir = metadata.is_dir();
 
@@ -195,7 +202,7 @@ fn read_children_sync(dir: &Path, root: &Path) -> Result<Vec<DirOrFile>, FileErr
         let name = entry.file_name().to_string_lossy().into_owned();
 
         let full_path = strip_verbatim_prefix(&path.to_string_lossy());
-        let relative_path = relative_slash(path.strip_prefix(root).unwrap_or(&path));
+        let relative_path = relative_api_path(path.strip_prefix(root).unwrap_or(&path));
 
         children.push(DirOrFile {
             name,
@@ -252,7 +259,7 @@ fn list_workspace_files_sync(root: &Path) -> Result<Vec<WorkspaceFlatFile>, File
             .unwrap_or_default();
 
         let full_path = strip_verbatim_prefix(&path.to_string_lossy());
-        let relative_path = relative_slash(path.strip_prefix(root).unwrap_or(path));
+        let relative_path = relative_api_path(path.strip_prefix(root).unwrap_or(path));
 
         files.push(WorkspaceFlatFile {
             name,
@@ -550,6 +557,32 @@ fn is_allowed_image_host(url: &reqwest::Url) -> bool {
     ALLOWED_IMAGE_HOSTS.contains(&host)
 }
 
+/// Whether a redirect from an allowed image URL may be followed: the target
+/// must pass the same protocol and host checks as the original URL, so an
+/// allowed host cannot bounce the fetch to an arbitrary (e.g. internal) one.
+fn redirect_target_allowed(url: &reqwest::Url) -> bool {
+    validate_remote_image_url(url.as_str()).is_ok()
+}
+
+/// The MIME type to return for a fetched remote image, or `None` if the
+/// response is not an image. The `Content-Type` header wins when it names an
+/// image; otherwise the URL's extension decides (raw file hosts often serve
+/// `.svg` / `.png` as `text/plain` or `application/octet-stream`).
+fn remote_image_mime(content_type: Option<&str>, url_path: &str) -> Option<String> {
+    let header = content_type
+        .and_then(|ct| ct.split(';').next())
+        .map(|s| s.trim().to_ascii_lowercase());
+    if let Some(mime) = header.as_deref()
+        && mime.starts_with("image/")
+    {
+        return Some(mime.to_owned());
+    }
+    mime_guess::from_path(url_path)
+        .first()
+        .map(|m| m.to_string())
+        .filter(|m| m.starts_with("image/"))
+}
+
 /// Validate a remote image URL: protocol must be HTTP(S) and host must be
 /// whitelisted.
 fn validate_remote_image_url(raw_url: &str) -> Result<reqwest::Url, String> {
@@ -743,7 +776,7 @@ impl crate::traits::IFileService for FileService {
 
         // Compute relative path from workspace
         let workspace_path = Path::new(workspace);
-        let relative_path = relative_slash(
+        let relative_path = relative_api_path(
             canonical
                 .strip_prefix(std::fs::canonicalize(workspace_path).unwrap_or_else(|_| workspace_path.to_path_buf()))
                 .unwrap_or(&canonical),
@@ -991,7 +1024,16 @@ impl crate::traits::IFileService for FileService {
         };
 
         let client = match reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= MAX_REDIRECTS {
+                    attempt.error("too many redirects")
+                } else if redirect_target_allowed(attempt.url()) {
+                    attempt.follow()
+                } else {
+                    // Stop: the 3xx is returned as-is and becomes the placeholder below.
+                    attempt.stop()
+                }
+            }))
             .timeout(REMOTE_IMAGE_TIMEOUT)
             .build()
         {
@@ -1023,20 +1065,16 @@ impl crate::traits::IFileService for FileService {
             return placeholder_svg_data_url();
         }
 
-        // Determine MIME from Content-Type header, fall back to URL extension
+        // Only images are returned: from the Content-Type header, else the URL extension.
         let content_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .and_then(|ct| ct.split(';').next())
-            .map(|s| s.trim().to_owned());
-
-        let mime = content_type.unwrap_or_else(|| {
-            mime_guess::from_path(parsed.path())
-                .first()
-                .map(|m| m.to_string())
-                .unwrap_or_else(|| "application/octet-stream".to_owned())
-        });
+            .map(str::to_owned);
+        let Some(mime) = remote_image_mime(content_type.as_deref(), response.url().path()) else {
+            warn!("remote content is not an image ({:?}) for '{}'", content_type, url);
+            return placeholder_svg_data_url();
+        };
 
         let bytes = match response.bytes().await {
             Ok(b) => b,
@@ -1104,10 +1142,11 @@ mod tests {
         let result = build_dir_tree_sync(dir.path(), dir.path()).unwrap();
 
         assert_eq!(result[0].relative_path, "folder");
-        assert_eq!(
-            Path::new(&result[0].children[0].relative_path),
-            Path::new("folder/file.txt")
-        );
+        assert_eq!(result[0].children[0].relative_path, "folder/file.txt");
+
+        let nested = build_dir_tree_sync(&sub, dir.path()).unwrap();
+        assert_eq!(nested[0].relative_path, "folder/file.txt");
+        assert_eq!(Path::new(&nested[0].full_path), sub.join("file.txt"));
     }
 
     #[test]
@@ -1172,6 +1211,21 @@ mod tests {
         let main_file = files.iter().find(|f| f.name == "main.rs").unwrap();
 
         assert_eq!(Path::new(&main_file.relative_path), Path::new("src/main.rs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_relative_paths_preserve_literal_backslashes_in_unix_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("src");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join(r"literal\name.rs"), "fn main() {}").unwrap();
+
+        let files = list_workspace_files_sync(dir.path()).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative_path, r"src/literal\name.rs");
+        let tree = build_dir_tree_sync(dir.path(), dir.path()).unwrap();
+        assert_eq!(tree[0].children[0].relative_path, r"src/literal\name.rs");
     }
 
     /// Regression for ELECTRON-3TG: production canonicalizes the workspace root
@@ -1711,6 +1765,40 @@ mod tests {
         // "sub.github.com" should NOT match "github.com"
         let url = reqwest::Url::parse("https://sub.github.com/img.png").unwrap();
         assert!(!is_allowed_image_host(&url));
+    }
+
+    #[test]
+    fn redirects_must_stay_on_allowed_hosts() {
+        let ok = reqwest::Url::parse("https://raw.githubusercontent.com/o/r/main/a.png").unwrap();
+        assert!(redirect_target_allowed(&ok));
+        for bad in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:25808/api/fs/read",
+            "https://evil.example/a.png",
+            "file:///etc/passwd",
+        ] {
+            let url = reqwest::Url::parse(bad).unwrap();
+            assert!(!redirect_target_allowed(&url), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_images_are_returned() {
+        assert_eq!(remote_image_mime(Some("image/png"), "/a"), Some("image/png".into()));
+        assert_eq!(
+            remote_image_mime(Some("Image/PNG; charset=x"), "/a"),
+            Some("image/png".into())
+        );
+        // Raw hosts serve images as text/plain: the extension decides.
+        assert_eq!(
+            remote_image_mime(Some("text/plain; charset=utf-8"), "/logo.svg"),
+            Some("image/svg+xml".into())
+        );
+        assert_eq!(remote_image_mime(None, "/pic.jpg"), Some("image/jpeg".into()));
+        // Not an image: no data URL.
+        assert_eq!(remote_image_mime(Some("text/html"), "/index.html"), None);
+        assert_eq!(remote_image_mime(Some("application/json"), "/api/data"), None);
+        assert_eq!(remote_image_mime(None, "/no-extension"), None);
     }
 
     #[test]

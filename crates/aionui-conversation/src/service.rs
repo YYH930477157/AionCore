@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use aionui_ai_agent::session_context::{AgentSessionContext, AgentSessionKind};
-use aionui_ai_agent::types::BuildTaskOptions;
+use aionui_ai_agent::types::{BuildTaskOptions, ContextWindowCapability};
 use aionui_ai_agent::{
     ActiveLeaseRegistry, AgentAvailabilityFeedbackPort, AgentError, AgentInstance, AgentSendError, IWorkerTaskManager,
     RuntimeTokenScope, RuntimeTokenService, TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
@@ -24,7 +24,7 @@ use aionui_api_types::{
     ConversationArtifactStatus, ConversationListResponse, ConversationMcpStatus, ConversationMcpStatusKind,
     ConversationNameUpdatedPayload, ConversationResponse, ConversationRuntimeSummary, CreateConversationRequest,
     EnsureConversationRuntimeResponse, ForkCapabilityView, ForkConversationRequest, ListConversationsQuery,
-    ListMessagesQuery, McpRuntimeSnapshot, MessageListResponse, MessageResponse, MessageSearchResponse,
+    ListMessagesQuery, McpRuntimeSnapshot, MessageListResponse, MessageResponse, MessageSearchResponse, ModelSettings,
     PromptCapabilityView, SearchMessagesQuery, SendMessageRequest, SendMessageResponse, SessionMcpServer,
     SessionMcpTransport, TEAM_MCP_SERVER_NAME, TeamMcpSelection, TeamSessionBinding, UpdateConversationArtifactRequest,
     UpdateConversationRequest, WebSocketMessage, assistant_avatar_response_value,
@@ -65,6 +65,7 @@ use crate::session_context::{AionrsRuntimeSeed, SessionContextBuilder};
 use crate::session_mentions;
 use crate::skill_resolver::SkillResolver;
 use crate::skill_snapshot::{backfill_skills_if_missing, compute_initial_skills};
+use crate::task_options::provider_model_from_conversation_row;
 use crate::turn_orchestrator::{ConversationTurnOrchestrator, ConversationTurnStatus, TurnStartInput};
 use std::sync::RwLock;
 
@@ -2411,24 +2412,37 @@ impl ConversationService {
 
         let now = now_ms();
 
+        let existing_extra_value: serde_json::Value =
+            serde_json::from_str(&existing.extra).unwrap_or_else(|_| serde_json::json!({}));
+        let old_workspace = existing_extra_value
+            .get("workspace")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mut workspace_changed = false;
+
         // Merge extra if provided. For aionrs, strip `extra.model` post-merge
         // so the row keeps a single canonical model source (top-level column).
         let mut merged_extra = if let Some(new_extra) = &req.extra {
-            let mut existing_extra: serde_json::Value =
-                serde_json::from_str(&existing.extra).unwrap_or_else(|_| serde_json::json!({}));
-            merge_json(&mut existing_extra, new_extra);
-            strip_request_owner_user_id(&mut existing_extra);
+            let mut merged = existing_extra_value;
+            merge_json(&mut merged, new_extra);
+            strip_request_owner_user_id(&mut merged);
             if existing_type == AgentType::Aionrs
-                && let Some(obj) = existing_extra.as_object_mut()
+                && let Some(obj) = merged.as_object_mut()
                 && obj.remove("model").is_some()
             {
                 warn!("aionrs update: stripped legacy `extra.model` from merged extra");
             }
             if new_extra.get("workspace").is_some() {
-                normalize_workspace_extra(&mut existing_extra)?;
+                normalize_workspace_extra(&mut merged)?;
+                let new_workspace = merged
+                    .get("workspace")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                workspace_changed = old_workspace != new_workspace;
             }
             Some(
-                serde_json::to_string(&existing_extra)
+                serde_json::to_string(&merged)
                     .map_err(|e| ConversationError::internal(format!("Failed to serialize merged extra: {e}")))?,
             )
         } else {
@@ -2529,13 +2543,22 @@ impl ConversationService {
             .await?;
         }
 
-        if model_changed {
+        let should_rebuild_task = workspace_changed || model_changed;
+        let kill_reason = workspace_changed.then_some(AgentKillReason::WorkspaceChanged);
+        if should_rebuild_task {
             info!(
-                model_changed = true,
-                "Conversation updated, killing agent task due to model change"
+                conversation_id = %id,
+                model_changed,
+                workspace_changed,
+                ?kill_reason,
+                "Conversation runtime context changed; recycling agent task"
             );
-            if let Err(e) = task_manager.kill(id, None) {
-                warn!(error = %ErrorChain(&e), "Failed to kill agent after model change");
+            if let Err(e) = task_manager.kill(id, kill_reason) {
+                warn!(
+                    conversation_id = %id,
+                    error = %ErrorChain(&e),
+                    "Failed to recycle agent after conversation update"
+                );
             }
         }
 
@@ -4925,14 +4948,16 @@ impl ConversationService {
         let workspace = self.managed_workspace_bootstrap(row).await?;
         let builder =
             SessionContextBuilder::new(&self.workspace_root, &self.agent_metadata_repo, &self.acp_session_repo);
-        match workspace.as_deref() {
+        let mut options = match workspace.as_deref() {
             Some(path) => {
                 builder
                     .build_options_with_workspace_override(row, Some(path), seed)
-                    .await
+                    .await?
             }
-            None => builder.build_options(row, seed).await,
-        }
+            None => builder.build_options(row, seed).await?,
+        };
+        self.stamp_provider_context_window(row, &mut options).await;
+        Ok(options)
     }
 
     pub async fn build_task_options_for_runtime(
@@ -4943,9 +4968,69 @@ impl ConversationService {
         reject_deprecated_runtime_row(row)?;
         let seed = self.load_aionrs_runtime_seed(row).await?;
         let workspace = self.managed_workspace_bootstrap(row).await?;
-        SessionContextBuilder::new(&self.workspace_root, &self.agent_metadata_repo, &self.acp_session_repo)
-            .build_options_with_workspace_override(row, workspace.as_deref().or(workspace_override), seed)
-            .await
+        let mut options =
+            SessionContextBuilder::new(&self.workspace_root, &self.agent_metadata_repo, &self.acp_session_repo)
+                .build_options_with_workspace_override(row, workspace.as_deref().or(workspace_override), seed)
+                .await?;
+        self.stamp_provider_context_window(row, &mut options).await;
+        Ok(options)
+    }
+
+    /// Record which effective context window this task is being built for.
+    ///
+    /// The engine's compaction thresholds are derived from the model/provider
+    /// `context_limit` exactly once, when the agent is created
+    /// (`apply_engine_compact_window`), so an edited window would otherwise
+    /// stay dormant until the conversation was restarted by hand. Stamping the
+    /// value onto the options lets `WorkerTaskManagerImpl::get_or_build_task`
+    /// notice the mismatch on the next turn and rebuild the task, which
+    /// re-reads the provider row and re-runs the resume-time compaction against
+    /// the new window.
+    async fn stamp_provider_context_window(
+        &self,
+        row: &aionui_db::models::ConversationRow,
+        options: &mut BuildTaskOptions,
+    ) {
+        let model = provider_model_from_conversation_row(row);
+        if model.provider_id.is_empty() {
+            // No provider selected (yet) — leave the window untracked so the
+            // comparison never forces a rebuild.
+            return;
+        }
+        let Some(provider_repo) = self.provider_repo() else {
+            return;
+        };
+        match provider_repo.find_by_id(&row.user_id, &model.provider_id).await {
+            Ok(Some(provider)) => {
+                let model_id = model
+                    .use_model
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&model.model);
+                let model_limit = serde_json::from_str::<HashMap<String, ModelSettings>>(&provider.model_settings)
+                    .ok()
+                    .and_then(|settings| settings.get(model_id).and_then(|s| s.context_limit))
+                    .filter(|limit| *limit > 0)
+                    .and_then(|limit| i64::try_from(limit).ok());
+                let effective_limit = model_limit.or(provider.context_limit.filter(|limit| *limit > 0));
+                options.runtime_capabilities.context_window = ContextWindowCapability::Known(effective_limit);
+            }
+            Ok(None) => {
+                debug!(
+                    conversation_id = %row.id,
+                    provider_id = %model.provider_id,
+                    "provider row is gone; leaving the context window untracked"
+                );
+            }
+            Err(error) => {
+                warn!(
+                    conversation_id = %row.id,
+                    provider_id = %model.provider_id,
+                    error = %error,
+                    "failed to read the provider context window; leaving it untracked"
+                );
+            }
+        }
     }
 
     /// Re-read the persisted resume anchor into a turn's `BuildTaskOptions`
@@ -5034,7 +5119,10 @@ impl ConversationService {
         stored_workspace: &str,
         resolved_workspace: &str,
     ) -> Result<(), ConversationError> {
-        if resolved_workspace.is_empty() || resolved_workspace == stored_workspace {
+        // Only a strictly empty legacy workspace may be filled automatically.
+        // A non-empty value is user-owned even when it is malformed or differs
+        // from the path reported by a cached agent.
+        if !stored_workspace.is_empty() || resolved_workspace.is_empty() {
             return Ok(());
         }
         if !self
@@ -5044,7 +5132,8 @@ impl ConversationService {
             return Ok(());
         }
 
-        // Fetch latest extra, merge the resolved workspace path in, and persist.
+        // The user may have selected a workspace after the caller captured its
+        // snapshot, so re-read the row immediately before persisting.
         let row = self
             .conversation_repo
             .get(user_id, conversation_id)
@@ -5055,6 +5144,14 @@ impl ConversationService {
             return Ok(());
         }
         let mut extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap_or_else(|_| serde_json::json!({}));
+        let latest_workspace = extra
+            .get("workspace")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if !latest_workspace.is_empty() {
+            return Ok(());
+        }
+
         extra["workspace"] = serde_json::Value::String(resolved_workspace.to_owned());
 
         let extra_json = serde_json::to_string(&extra)
@@ -5067,11 +5164,7 @@ impl ConversationService {
         };
         self.conversation_repo.update(user_id, conversation_id, &update).await?;
 
-        debug!(
-            conversation_id,
-            workspace = resolved_workspace,
-            "Persisted auto-resolved workspace to conversation.extra"
-        );
+        debug!(conversation_id, "Persisted legacy auto-resolved workspace");
         Ok(())
     }
 

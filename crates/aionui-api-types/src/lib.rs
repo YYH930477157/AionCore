@@ -206,7 +206,7 @@ pub use system::{
 pub use team::{
     AddAgentRequest, AnswerTeamQuestionRequest, CancelTeamChildTurnRequest, CancelTeamRunRequest, CreateTeamBody,
     CreateTeamRequest, InterruptTeamAgentRequest, PauseTeamSlotRequest, RenameAgentRequest, RenameTeamRequest,
-    SendAgentMessageRequest, SendTeamMessageRequest, TEAM_MEMBER_EXTRAS_KEY, TeamActivityCursor,
+    SendAgentMessageRequest, SendTeamMessageRequest, SetTeamLeadRequest, TEAM_MEMBER_EXTRAS_KEY, TeamActivityCursor,
     TeamActivityItemResponse, TeamActivityKind, TeamActivityPageResponse, TeamAgentInput, TeamAgentRemovedPayload,
     TeamAgentRenamedPayload, TeamAgentResponse, TeamAgentRuntimeStatus, TeamAgentRuntimeStatusPayload,
     TeamAgentSpawnedPayload, TeamAgentStatusPayload, TeamChildTurnPayload, TeamContextResetAvailability,

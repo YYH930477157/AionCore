@@ -243,11 +243,10 @@ async fn orphan_folder_is_adopted_on_next_create() {
 // ── bad paths (assert specific codes) ────────────────────────────────────
 
 #[tokio::test]
-#[cfg_attr(windows, ignore = "undefined")]
 async fn create_standard_missing_dir_is_folder_not_found() {
     let (svc, _db) = service().await;
-    let temp = tempfile::tempdir().unwrap();
-    let missing = uri_of(&temp.path().join("nonexistent-aionui-xyz-8f3a2b1c"));
+    let root = tempfile::tempdir().unwrap();
+    let missing = uri_of(&root.path().join("nonexistent"));
     let err = svc.create_standard("system_default_user", missing).await.unwrap_err();
     assert_eq!(err.code(), "folder_not_found");
 }

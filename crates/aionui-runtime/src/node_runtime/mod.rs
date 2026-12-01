@@ -468,6 +468,7 @@ mod tests {
         String::from_utf8(buffer.lock().expect("lock").clone()).expect("utf8")
     }
 
+    #[cfg(unix)]
     fn write_executable(path: &std::path::Path, body: &str) {
         fs::write(path, body).expect("write executable");
         #[cfg(unix)]
@@ -479,32 +480,25 @@ mod tests {
         }
     }
 
-    async fn fake_managed_runtime(root: &std::path::Path) -> ResolvedNodeRuntime {
-        fs::create_dir_all(root).expect("create runtime root");
-        #[cfg(windows)]
-        {
-            // Windows needs a PE executable, not a renamed shell script. Compile
-            // a tiny version responder with the same Rust toolchain as this test.
-            let source = root.join("version_fixture.rs");
-            fs::write(&source, r#"fn main() { println!("v24.11.0"); }"#).unwrap();
-            let mut compiler = crate::Builder::clean_cli("rustc");
-            compiler.arg(&source).arg("-o").arg(root.join("node.exe"));
-            let output = compiler.output().await.expect("compile version fixture");
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-            write_executable(&root.join("npm.cmd"), "@echo off\r\necho 24.11.0\r\n");
-            write_executable(&root.join("npx.cmd"), "@echo off\r\necho 24.11.0\r\n");
+    fn fake_managed_runtime(root: &std::path::Path) -> ResolvedNodeRuntime {
+        let node = crate::test_support::write_node_runtime(root);
+        let npm_bin = root.join(if cfg!(windows) {
+            "node_modules/npm/bin"
+        } else {
+            "lib/node_modules/npm/bin"
+        });
+
+        ResolvedNodeRuntime {
+            source: ResolvedNodeSource::Managed,
+            root: root.to_path_buf(),
+            version: semver::Version::new(0, 0, 0),
+            node_path: node.clone(),
+            npm_path: node.clone(),
+            npm_args_prefix: vec![npm_bin.join("npm-cli.js").into_os_string()],
+            npx_path: node,
+            npx_args_prefix: vec![npm_bin.join("npx-cli.js").into_os_string()],
+            env: vec![],
         }
-        #[cfg(unix)]
-        {
-            let bin = root.join("bin");
-            fs::create_dir_all(&bin).expect("create runtime bin");
-            write_executable(&bin.join("node"), "#!/bin/sh\necho v24.11.0\n");
-            write_executable(&bin.join("npm"), "#!/bin/sh\necho 24.11.0\n");
-            write_executable(&bin.join("npx"), "#!/bin/sh\necho 24.11.0\n");
-        }
-        managed::validate_managed_runtime(root, None)
-            .await
-            .expect("valid fixture runtime")
     }
 
     fn test_managed_runtime_cache_lock() -> &'static tokio::sync::Mutex<()> {
@@ -890,12 +884,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(windows, ignore = "spawns POSIX commands or asserts POSIX path semantics")]
     async fn stale_managed_runtime_cache_is_evicted_when_root_is_deleted() {
         let _guard = test_managed_runtime_cache_lock().lock().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path().join("node-v24.11.0-test");
-        let runtime = fake_managed_runtime(&root).await;
+        let runtime = fake_managed_runtime(&root);
         *managed_runtime_cache().lock().await = Some(runtime.clone());
 
         let cached = cached_managed_runtime_unreported()
@@ -916,12 +909,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(windows, ignore = "spawns POSIX commands or asserts POSIX path semantics")]
     async fn cached_managed_runtime_emits_ready_after_validation() {
         let _guard = test_managed_runtime_cache_lock().lock().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path().join("node-v24.11.0-test");
-        let runtime = fake_managed_runtime(&root).await;
+        let runtime = fake_managed_runtime(&root);
         *managed_runtime_cache().lock().await = Some(runtime.clone());
 
         let phases = Arc::new(Mutex::new(Vec::<NodeRuntimeProgressPhase>::new()));

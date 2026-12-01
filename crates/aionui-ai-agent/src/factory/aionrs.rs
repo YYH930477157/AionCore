@@ -517,7 +517,14 @@ fn uses_openai_responses_api(platform: &str, mapped_provider: &str, model_id: &s
     }
 
     let model = model_id.to_ascii_lowercase();
-    model == "gpt-5.6" || model.starts_with("gpt-5.6-")
+    // GPT-6.1 rejects function tools with reasoning_effort on Chat Completions.
+    // Match family boundaries rather than unrelated names such as gpt-6.10.
+    ["gpt-5.6", "gpt-6.1"].iter().any(|family| {
+        model == *family
+            || model
+                .strip_prefix(*family)
+                .is_some_and(|suffix| suffix.starts_with('-'))
+    })
 }
 
 fn rewrite_openai_api_url(url: &str, mode: OpenAiApiMode) -> Option<String> {
@@ -699,6 +706,11 @@ async fn row_to_mcp_server_config(
     let value: serde_json::Value =
         serde_json::from_str(&row.transport_config).map_err(|e| format!("invalid transport_config JSON: {e}"))?;
 
+    // Whether this server's tools are sent to the LLM as name-only stubs, to be
+    // loaded on demand via ToolSearch. Absent key preserves the previous
+    // behaviour (all schemas eager); an explicit `true` opts the server in.
+    let deferred = value.get("deferred").and_then(|v| v.as_bool()).unwrap_or(false);
+
     match row.transport_type.as_str() {
         "stdio" => {
             let command = value
@@ -729,7 +741,7 @@ async fn row_to_mcp_server_config(
                 env: Some(env),
                 url: None,
                 headers: None,
-                deferred: Some(false),
+                deferred: Some(deferred),
                 startup_timeout_ms: None,
             })
         }
@@ -755,7 +767,7 @@ async fn row_to_mcp_server_config(
                 env: None,
                 url: Some(url.to_owned()),
                 headers: Some(headers),
-                deferred: Some(false),
+                deferred: Some(deferred),
                 startup_timeout_ms: None,
             })
         }
@@ -781,7 +793,7 @@ async fn row_to_mcp_server_config(
                 env: None,
                 url: Some(url.to_owned()),
                 headers: Some(headers),
-                deferred: Some(false),
+                deferred: Some(deferred),
                 startup_timeout_ms: None,
             })
         }
@@ -996,15 +1008,17 @@ mod model_settings_test;
 mod tests {
     use super::*;
     use aionui_realtime::BroadcastEventBus;
+    #[cfg(unix)]
     use aionui_runtime::{ManagedResourcesMode, init as init_runtime, set_managed_resources_mode};
+    use std::path::Path;
+    #[cfg(unix)]
     use std::sync::OnceLock;
-    use std::{
-        mem,
-        path::{Path, PathBuf},
-    };
+    #[cfg(unix)]
+    use std::{mem, path::PathBuf};
 
     const TEST_USER_ID: &str = "user-1";
 
+    #[cfg(unix)]
     fn path_test_lock() -> &'static tokio::sync::Mutex<()> {
         static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -1253,6 +1267,34 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn row_to_mcp_server_config_defaults_deferred_to_false() {
+        let row = make_row("docs", "http", r#"{"url":"https://example.test/mcp"}"#, true, false);
+
+        let config = row_to_mcp_server_config(&row, "user-row", "conv-row", test_broadcaster())
+            .await
+            .expect("convert");
+
+        assert_eq!(config.deferred, Some(false));
+    }
+
+    #[tokio::test]
+    async fn row_to_mcp_server_config_honours_explicit_deferred() {
+        let row = make_row(
+            "docs",
+            "http",
+            r#"{"url":"https://example.test/mcp","deferred":true}"#,
+            true,
+            false,
+        );
+
+        let config = row_to_mcp_server_config(&row, "user-row", "conv-row", test_broadcaster())
+            .await
+            .expect("convert");
+
+        assert_eq!(config.deferred, Some(true));
+    }
+
     struct ProviderMappingCase<'a> {
         name: &'a str,
         platform: &'a str,
@@ -1434,11 +1476,15 @@ mod tests {
     }
 
     #[test]
-    fn openai_protocol_gpt_5_6_family_uses_responses() {
+    fn openai_protocol_supported_gpt_families_use_responses() {
         let cases = [
             ("openai", "https://api.openai.com/v1", "gpt-5.6"),
             ("custom", "https://api.openai.com/v1", "gpt-5.6-sol"),
             ("new-api", "https://proxy.example.com/v1", "GPT-5.6-SOL-2026-07-01"),
+            ("openai", "https://api.openai.com/v1", "gpt-6.1"),
+            ("openai", "https://api.openai.com/v1", "gpt-6.1-sol"),
+            ("custom", "https://proxy.example.com/v1", "gpt-6.1-terra"),
+            ("new-api", "https://proxy.example.com/v1", "GPT-6.1-SOL-2026-11-01"),
         ];
 
         for (platform, raw_base_url, model_id) in cases {
@@ -1456,6 +1502,11 @@ mod tests {
             ("gemini", "openai", "gpt-5.6-sol", false),
             ("bedrock", "bedrock", "openai.gpt-5.6-sol", false),
             ("openai", "openai", "gpt-5.60-sol", false),
+            ("gemini", "openai", "gpt-6.1-sol", false),
+            ("bedrock", "bedrock", "openai.gpt-6.1-sol", false),
+            ("openai", "openai", "gpt-6.10-sol", false),
+            ("openai", "openai", "gpt-6.1sol", false),
+            ("openai", "openai", "gpt-4o", false),
         ];
 
         for (platform, provider, model_id, is_full_url) in cases {
@@ -1472,18 +1523,27 @@ mod tests {
     }
 
     #[test]
-    fn openai_protocol_gpt_5_6_full_url_is_rewritten_to_responses() {
-        for raw_base_url in [
-            "https://api.openai.com/v1/chat/completions",
-            "https://proxy.example.com/v1/chat/completions/",
-            "https://api.openai.com/v1/responses",
-        ] {
-            let (base_url, compat) =
-                resolve_aionrs_url_and_compat("custom", raw_base_url, "openai", "gpt-5.6-sol", true);
+    fn openai_protocol_supported_gpt_full_url_is_rewritten_to_responses() {
+        for model_id in ["gpt-5.6-sol", "gpt-6.1-sol"] {
+            for raw_base_url in [
+                "https://api.openai.com/v1/chat/completions",
+                "https://proxy.example.com/v1/chat/completions/",
+                "https://api.openai.com/v1/responses",
+            ] {
+                let (base_url, compat) =
+                    resolve_aionrs_url_and_compat("custom", raw_base_url, "openai", model_id, true);
 
-            assert!(base_url.as_deref().unwrap().ends_with("/responses"), "{raw_base_url}");
-            assert_eq!(compat.openai_api_mode, Some(OpenAiApiMode::Responses), "{raw_base_url}");
-            assert_eq!(compat.api_path.as_deref(), Some(""), "{raw_base_url}");
+                assert!(
+                    base_url.as_deref().unwrap().ends_with("/responses"),
+                    "{model_id}/{raw_base_url}"
+                );
+                assert_eq!(
+                    compat.openai_api_mode,
+                    Some(OpenAiApiMode::Responses),
+                    "{model_id}/{raw_base_url}"
+                );
+                assert_eq!(compat.api_path.as_deref(), Some(""), "{model_id}/{raw_base_url}");
+            }
         }
     }
 

@@ -275,6 +275,16 @@ async fn spawn_and_connect_acp_once(
         notification_tx,
         &params.conversation_id,
         Some(std::path::PathBuf::from(&params.workspace.path)),
+        // ACP `terminal/create` subprocesses are children of this daemon, not
+        // of the agent process — forward the session's AIONUI_* runtime env so
+        // the agent-facing `aioncore` helper CLI works inside them.
+        params
+            .command_spec
+            .env
+            .iter()
+            .filter(|e| e.name.starts_with("AIONUI_"))
+            .map(|e| (e.name.clone(), e.value.clone()))
+            .collect(),
         crate::protocol::acp_init_budget::init_budget(&params.command_spec),
     );
     tokio::pin!(connect_fut);
@@ -474,7 +484,7 @@ fn confirm_option_id(data: &Value) -> Option<String> {
 /// leaves the backend. All handshake columns, WebSocket payloads, and
 /// HTTP responses share this rule — callers should go through this
 /// helper instead of `serde_json::to_value` directly.
-pub(super) fn sdk_to_snake_value<T: serde::Serialize>(value: &T) -> Option<Value> {
+pub(crate) fn sdk_to_snake_value<T: serde::Serialize>(value: &T) -> Option<Value> {
     let mut v = serde_json::to_value(value).ok()?;
     normalize_keys_to_snake_case(&mut v);
     Some(v)
@@ -1722,9 +1732,11 @@ impl AcpAgentManager {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::register_spawned_process;
     use super::{
         build_acp_final_input_dump_value, emit_kill_terminal, exit_status_parts, normalize_config_option_request_value,
-        register_spawned_process, user_facing_message,
+        user_facing_message,
     };
     use crate::agent_runtime::AgentRuntime;
     use crate::error::AgentError;

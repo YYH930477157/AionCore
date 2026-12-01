@@ -287,19 +287,34 @@ async fn cj3_create_missing_required_fields() {
     ensure_default_assistant(&mut app, &token, &csrf).await;
 
     let invalid_bodies = vec![
-        json!({"schedule": {"kind": "every", "every_ms": 60000}, "conversation_id": "c1", "created_by": "user", "agent_config": default_assistant_agent_config("X")}),
-        json!({"name": "X", "conversation_id": "c1", "created_by": "user", "agent_config": default_assistant_agent_config("X")}),
-        json!({"name": "X", "schedule": {"kind": "every", "every_ms": 60000}, "created_by": "user", "agent_config": default_assistant_agent_config("X")}),
-        json!({"name": "X", "schedule": {"kind": "every", "every_ms": 60000}, "conversation_id": "c1", "created_by": "user"}),
+        (
+            json!({"schedule": {"kind": "every", "every_ms": 60000}, "conversation_id": "c1", "created_by": "user", "agent_config": default_assistant_agent_config("X")}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"name": "X", "conversation_id": "c1", "created_by": "user", "agent_config": default_assistant_agent_config("X")}),
+            StatusCode::BAD_REQUEST,
+        ),
+        // `conversation_id` is optional at deserialization time (PR #858) so nested
+        // GET-shaped `new_conversation` payloads work; default `existing` mode rejects
+        // an omitted conversation_id at the service layer as NotFound.
+        (
+            json!({"name": "X", "schedule": {"kind": "every", "every_ms": 60000}, "created_by": "user", "agent_config": default_assistant_agent_config("X")}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({"name": "X", "schedule": {"kind": "every", "every_ms": 60000}, "conversation_id": "c1", "created_by": "user"}),
+            StatusCode::BAD_REQUEST,
+        ),
     ];
 
-    for body in invalid_bodies {
+    for (body, expected_status) in invalid_bodies {
         let req = json_with_token("POST", "/api/cron/jobs", body, &token, &csrf);
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(
             resp.status(),
-            StatusCode::BAD_REQUEST,
-            "missing field should return 400"
+            expected_status,
+            "missing required field should be rejected with {expected_status}"
         );
     }
 }
@@ -437,6 +452,9 @@ async fn cj5b_run_now_legacy_workspace_with_whitespace_succeeds() {
             schedule_description: Some("every minute".into()),
             payload_message: "test message".into(),
             execution_mode: "new_conversation".into(),
+            action: "agent".into(),
+            shell_workspace: None,
+            shell_timeout_ms: None,
             agent_config: Some(
                 json!({
                     "name": "Cron Agent",
