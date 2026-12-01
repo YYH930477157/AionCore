@@ -129,6 +129,13 @@ pub struct ClearAgentContextInput {
     pub slot_id: String,
 }
 
+/// Arguments for the `team_ask_user` MCP tool call.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskUserInput {
+    pub questions: Vec<aionui_api_types::TeamQuestionPrompt>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ShutdownAgentInput {
     pub slot_id: String,
@@ -161,7 +168,7 @@ mod tests {
 
     #[test]
     fn all_descriptors_count() {
-        assert_eq!(all_tool_descriptors().len(), 13);
+        assert_eq!(all_tool_descriptors().len(), 14);
     }
 
     #[test]
@@ -170,7 +177,7 @@ mod tests {
         let mut names: Vec<&str> = descs.iter().map(|d| d.name.as_str()).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 13);
+        assert_eq!(names.len(), 14);
     }
 
     #[test]

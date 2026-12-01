@@ -3,8 +3,9 @@ use std::sync::Arc;
 use aionui_api_types::{
     TeamAgentRemovedPayload, TeamAgentRenamedPayload, TeamAgentRuntimeStatus, TeamAgentRuntimeStatusPayload,
     TeamAgentSpawnedPayload, TeamAgentStatusPayload, TeamChildTurnPayload, TeamMailboxChange,
-    TeamMailboxChangedPayload, TeamMailboxMessageResponse, TeamRunPayload, TeamSlotWorkChangedPayload, TeamTaskChange,
-    TeamTaskChangedPayload, TeamTaskResponse, WebSocketMessage,
+    TeamMailboxChangedPayload, TeamMailboxMessageResponse, TeamQuestionChange, TeamQuestionChangedPayload,
+    TeamRunPayload, TeamSlotWorkChangedPayload, TeamTaskChange, TeamTaskChangedPayload, TeamTaskResponse,
+    TeamUserQuestionResponse, WebSocketMessage,
 };
 use aionui_realtime::EventBroadcaster;
 use serde::Serialize;
@@ -37,6 +38,7 @@ pub const TEAM_CHILD_TURN_STARTED_EVENT: &str = "team.childTurnStarted";
 pub const TEAM_CHILD_TURN_COMPLETED_EVENT: &str = "team.childTurnCompleted";
 pub const TEAM_CHILD_TURN_CANCELLED_EVENT: &str = "team.childTurnCancelled";
 pub const TEAM_SLOT_WORK_CHANGED_EVENT: &str = "team.slotWorkChanged";
+pub const TEAM_QUESTION_CHANGED_EVENT: &str = "team.questionChanged";
 
 pub struct TeamEventEmitter {
     team_id: String,
@@ -219,6 +221,25 @@ impl TeamEventEmitter {
             change,
         };
         let event = WebSocketMessage::new(TEAM_MAILBOX_CHANGED_EVENT, self.scoped_payload(payload));
+        self.broadcaster.broadcast(event);
+    }
+
+    /// Broadcast `team.questionChanged` when a member asks the user something
+    /// or the question leaves the pending list.
+    pub fn broadcast_question_changed(&self, question: TeamUserQuestionResponse, change: TeamQuestionChange) {
+        debug!(
+            event_name = TEAM_QUESTION_CHANGED_EVENT,
+            team_id = %self.team_id,
+            question_id = %question.id,
+            change = ?change,
+            "team websocket event emitted"
+        );
+        let payload = TeamQuestionChangedPayload {
+            team_id: self.team_id.clone(),
+            question,
+            change,
+        };
+        let event = WebSocketMessage::new(TEAM_QUESTION_CHANGED_EVENT, self.scoped_payload(payload));
         self.broadcaster.broadcast(event);
     }
 }
@@ -463,6 +484,7 @@ mod tests {
                 active_turn_slow_threshold_ms: None,
                 blocked_reason: None,
                 team_run_id: None,
+                active_message_ids: Vec::new(),
             },
         });
 
@@ -499,6 +521,7 @@ mod tests {
                 active_turn_slow_threshold_ms: Some(3),
                 blocked_reason: None,
                 team_run_id: Some("run-1".into()),
+                active_message_ids: Vec::new(),
             },
         });
 

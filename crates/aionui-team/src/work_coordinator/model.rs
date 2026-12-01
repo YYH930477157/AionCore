@@ -308,6 +308,22 @@ pub(crate) struct InterruptBatchResult {
     pub(crate) terminal_message_ids: Vec<String>,
 }
 
+/// Where a withdrawn mailbox message stood in a slot's work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WithdrawPlan {
+    /// The running (or starting) turn carries the message or has read it. The
+    /// caller cancels that batch and its turn.
+    Active {
+        batch: Box<WorkBatch>,
+        turn_id: Option<String>,
+    },
+    /// Queued intents owned the message; they are cancelled already.
+    Queued,
+    /// No intent owned the message (a signal-only row, or one not reconciled
+    /// yet), so nothing was waiting on it.
+    Unowned,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PauseWorkResult {
     pub(crate) cancel_target: Option<BatchCancelTarget>,

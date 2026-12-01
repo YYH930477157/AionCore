@@ -457,6 +457,33 @@ async fn delete_mailbox_by_team() {
 }
 
 #[tokio::test]
+async fn delete_unread_message_spares_read_rows_and_other_owners() {
+    let (repo, _db) = repo().await;
+    repo.create_team(&make_team("t1", "Team1")).await.unwrap();
+    repo.write_message(DEFAULT_USER_ID, &make_mailbox_msg("m1", "t1", "a1", "a2", "message"))
+        .await
+        .unwrap();
+    repo.write_message(DEFAULT_USER_ID, &make_mailbox_msg("m2", "t1", "a1", "a2", "message"))
+        .await
+        .unwrap();
+    repo.mark_read_batch(DEFAULT_USER_ID, "t1", &["m2".to_owned()])
+        .await
+        .unwrap();
+
+    assert!(!repo.delete_unread_message("someone-else", "t1", "m1").await.unwrap());
+    assert!(!repo.delete_unread_message(DEFAULT_USER_ID, "t1", "m2").await.unwrap());
+    assert!(!repo.delete_unread_message(DEFAULT_USER_ID, "t2", "m1").await.unwrap());
+    assert!(repo.delete_unread_message(DEFAULT_USER_ID, "t1", "m1").await.unwrap());
+    assert!(!repo.delete_unread_message(DEFAULT_USER_ID, "t1", "m1").await.unwrap());
+
+    let history = repo.get_history(DEFAULT_USER_ID, "t1", "a1", None).await.unwrap();
+    assert_eq!(
+        history.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        vec!["m2"]
+    );
+}
+
+#[tokio::test]
 async fn list_messages_by_team_orders_desc_and_clamps_limit() {
     let (repo, _db) = repo().await;
     repo.create_team(&make_team("t1", "Team")).await.unwrap();

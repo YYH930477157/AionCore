@@ -260,6 +260,35 @@ struct ClearAgentContextParams {
     slot_id: String,
 }
 
+#[derive(Deserialize, serde::Serialize, schemars::JsonSchema)]
+struct AskUserOptionParams {
+    /// Display text (1-5 words).
+    label: String,
+    /// What choosing this means.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+}
+
+#[derive(Deserialize, serde::Serialize, schemars::JsonSchema)]
+struct AskUserQuestionParams {
+    /// The complete question.
+    question: String,
+    /// Very short label shown above the question (max 30 characters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    header: Option<String>,
+    /// Choices to click; the user can always type their own answer instead.
+    options: Vec<AskUserOptionParams>,
+    /// Allow picking more than one option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    multiple: Option<bool>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct AskUserParams {
+    /// Questions to ask, in order (1-4).
+    questions: Vec<AskUserQuestionParams>,
+}
+
 #[derive(Deserialize, schemars::JsonSchema)]
 struct ShutdownAgentParams {
     /// Agent slot_id to shut down.
@@ -425,6 +454,24 @@ impl TeamStdioServer {
             &serde_json::json!({ "slot_id": params.slot_id, "reason": params.reason }),
         )
         .await
+    }
+
+    #[tool(
+        name = "team_ask_user",
+        // Must equal aionui_api_types::TEAM_ASK_USER_DESCRIPTION (the macro takes a literal only).
+        description = "Ask the user one or more questions and wait for the answer. Use it when you need a decision or clarification only the user can give: choosing between approaches, approving a plan or the teammate lineup, or filling in a missing requirement.
+
+Usage notes:
+- The user sees a dialog with your options and can always type their own answer, so do not add an \"Other\" option.
+- Give 2-4 short options per question. If you recommend one, put it first and end its label with \"(Recommended)\".
+- Set multiple=true when several options may be picked together.
+- Ask everything you need in one call instead of several calls in a row.
+- Do not ask what the conversation, the task board or the code already answers, and do not use it to report results.
+- Your turn waits until the user answers. The result lists each question with the chosen answers; if the user dismisses the dialog, end your turn and wait for their next message."
+    )]
+    async fn ask_user(&self, Parameters(params): Parameters<AskUserParams>) -> CallToolResult {
+        self.forward_to_tcp("team_ask_user", &serde_json::json!({ "questions": params.questions }))
+            .await
     }
 
     #[tool(
@@ -871,7 +918,7 @@ mod tests {
     fn team_stdio_descriptions_match_prompt_registry() {
         let router = TeamStdioServer::tool_router();
         let tools = router.list_all();
-        assert_eq!(tools.len(), 13, "stdio must expose the complete shared registry");
+        assert_eq!(tools.len(), 14, "stdio must expose the complete shared registry");
         let mut actual_names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         actual_names.sort_unstable();
         let mut expected_names: Vec<_> = aionui_team_prompts::tools::team_tool_specs()

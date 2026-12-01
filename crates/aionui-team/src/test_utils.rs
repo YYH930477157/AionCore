@@ -233,6 +233,15 @@ impl ITeamRepository for MockTeamRepo {
         Ok(())
     }
 
+    async fn delete_unread_message(&self, _user_id: &str, team_id: &str, id: &str) -> Result<bool, DbError> {
+        let mut state = self.state.lock().unwrap();
+        let before = state.messages.len();
+        state
+            .messages
+            .retain(|m| !(m.team_id == team_id && m.id == id && !m.read));
+        Ok(state.messages.len() != before)
+    }
+
     // ── TaskBoard ───────────────────────────────────────────────────
 
     async fn create_task(&self, _user_id: &str, row: &TeamTaskRow) -> Result<(), DbError> {
@@ -836,6 +845,13 @@ pub(crate) mod workspace_harness {
                 .unwrap()
                 .retain(|message| message.team_id != team_id);
             Ok(())
+        }
+
+        async fn delete_unread_message(&self, _user_id: &str, team_id: &str, id: &str) -> Result<bool, DbError> {
+            let mut messages = self.messages.lock().unwrap();
+            let before = messages.len();
+            messages.retain(|message| !(message.team_id == team_id && message.id == id && !message.read));
+            Ok(messages.len() != before)
         }
 
         async fn create_task(&self, _user_id: &str, _row: &TeamTaskRow) -> Result<(), DbError> {

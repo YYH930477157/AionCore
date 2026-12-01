@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use aionui_ai_agent::IWorkerTaskManager;
@@ -140,6 +141,11 @@ pub struct TeamSession {
     /// Reset only by constructing a fresh `TeamSession` during a new restore,
     /// reconnect, or explicit re-ensure lifecycle.
     recovery_scan_completed: AtomicBool,
+    /// Per slot: messages the user withdrew after the slot's turn had them.
+    /// The next wake tells the agent to ignore them (see `withdraw`).
+    withdrawn_notes: Mutex<HashMap<String, Vec<String>>>,
+    /// Questions members asked the user that wait for an answer (see `questions`).
+    questions: Mutex<questions::PendingQuestions>,
 }
 
 impl TeamSession {
@@ -252,6 +258,8 @@ impl TeamSession {
             member_runtimes,
             prompt_dump,
             recovery_scan_completed: AtomicBool::new(false),
+            withdrawn_notes: Mutex::new(HashMap::new()),
+            questions: Mutex::new(HashMap::new()),
         })
     }
 
@@ -442,6 +450,10 @@ impl TeamSession {
                     (command, false)
                 } else {
                     let wake_body = build_wake_payload(&agent, &tasks, &claimed_unread, &current_slot_ids);
+                    let wake_body = match self.take_withdrawn_notes(slot_id) {
+                        Some(notes) => format!("{notes}{wake_body}"),
+                        None => wake_body,
+                    };
                     let needs_role_prompt = self.scheduler.take_needs_role_prompt(slot_id).await;
                     let first_message = if needs_role_prompt {
                         let tool_transport = self.team_tool_transport_for_agent(&agent).await?;
@@ -1288,6 +1300,9 @@ impl TeamSession {
                 "team run {team_run_id} is not active"
             )));
         }
+        // A turn waiting in team_ask_user only returns once its question is
+        // gone, so drop the question before stopping the turn.
+        self.cancel_questions_for_slot(slot_id);
         let outcome = self.work_coordinator.pause_slot(slot_id);
         if let Some(target) = outcome.cancel_target {
             if let Some(turn_id) = target.turn_id {
@@ -1996,6 +2011,7 @@ impl TeamSession {
 
     pub fn stop(&self) {
         info!(team_id = %self.team.id, generation = %self.generation(), "TeamSession stopping");
+        self.cancel_all_questions();
         self.work_coordinator.stop();
         self.member_runtimes.stop();
         self.event_loops.shutdown();
@@ -2433,6 +2449,9 @@ async fn cleanup_stale_attach(
         "stale team member runtime attach completion rejected"
     );
 }
+
+mod questions;
+mod withdraw;
 
 #[cfg(test)]
 mod tests {
@@ -4454,6 +4473,330 @@ mod tests {
             "team.agentSpawned must not be emitted when guard rejects the caller; saw {:?}",
             recorder.names()
         );
+        session.stop();
+    }
+
+    // ── Withdrawing mailbox messages ────────────────────────────────
+
+    /// Records every turn prompt; holds the first turn open until released.
+    struct RecordingFirstTurnBlockingPort {
+        prompts: Mutex<Vec<String>>,
+        started_tx: tokio::sync::mpsc::UnboundedSender<()>,
+        first_release_rx: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ports::AgentTurnExecutionPort for RecordingFirstTurnBlockingPort {
+        async fn run_agent_turn(
+            &self,
+            request: crate::ports::AgentTurnRequest,
+        ) -> Result<crate::ports::AgentTurnOutcome, crate::ports::AgentTurnExecutionError> {
+            let turn_id = {
+                let mut prompts = self.prompts.lock().unwrap();
+                prompts.push(request.content.clone());
+                format!("turn-{}", prompts.len())
+            };
+            if let Some(on_started) = request.on_started.as_ref() {
+                on_started(crate::ports::AgentTurnStarted {
+                    team_run_id: request.team_run_id.clone(),
+                    slot_id: request.slot_id.clone(),
+                    role: request.role.clone(),
+                    conversation_id: request.conversation_id.clone(),
+                    turn_id: turn_id.clone(),
+                })
+                .await;
+            }
+            let _ = self.started_tx.send(());
+            let release_rx = self.first_release_rx.lock().unwrap().take();
+            if let Some(rx) = release_rx {
+                let _ = rx.await;
+            }
+            Ok(crate::ports::AgentTurnOutcome {
+                conversation_id: request.conversation_id,
+                turn_id,
+                status: crate::ports::AgentTurnStatus::Completed,
+                runtime: None,
+            })
+        }
+    }
+
+    /// Writes an agent-to-agent message and queues it the way
+    /// `team_send_message` does.
+    async fn enqueue_agent_message(session: &TeamSession, to: &str, from: &str, content: &str) -> String {
+        let role = if to == "lead-1" {
+            TeamRunTargetRole::Lead
+        } else {
+            TeamRunTargetRole::Teammate
+        };
+        let lease = session
+            .work_coordinator
+            .acquire_enqueue(EnqueueRequest {
+                slot_id: to.into(),
+                role,
+                source: WorkSource::McpSendMessage,
+                binding: CausalBinding::Background,
+            })
+            .unwrap();
+        let message = session
+            .mailbox
+            .write("t1", to, from, MailboxMessageType::Message, content, None)
+            .await
+            .unwrap();
+        session
+            .commit_persisted_enqueue(&lease, message.id.clone())
+            .await
+            .unwrap();
+        session.event_loops.notify(to);
+        message.id
+    }
+
+    #[tokio::test]
+    async fn withdraw_drops_a_queued_message_before_delivery() {
+        let (session, repo) = start_session_with(empty_task_manager()).await;
+        let stale = enqueue_agent_message(&session, "lead-1", "worker-1", "stale report").await;
+        let fresh = enqueue_agent_message(&session, "lead-1", "worker-1", "fresh report").await;
+
+        let response = session.withdraw_message(&stale).await.unwrap();
+
+        assert_eq!(response.outcome, aionui_api_types::TeamWithdrawOutcome::Withdrawn);
+        let ids = repo
+            .state
+            .lock()
+            .unwrap()
+            .messages
+            .iter()
+            .map(|message| message.id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec![fresh.clone()], "only the withdrawn row is deleted");
+        let slot = session.work_coordinator.slot_snapshot("lead-1").unwrap();
+        assert_eq!(slot.queued_background_count, 1);
+        assert!(
+            session.take_withdrawn_notes("lead-1").is_none(),
+            "an undelivered message needs no ignore note"
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn withdraw_stops_the_turn_and_tells_the_next_wake_to_ignore_it() {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let port = Arc::new(RecordingFirstTurnBlockingPort {
+            prompts: Mutex::new(Vec::new()),
+            started_tx,
+            first_release_rx: Mutex::new(Some(release_rx)),
+        });
+        let repo = Arc::new(MockTeamRepo::new());
+        let repo_dyn: Arc<dyn ITeamRepository> = repo.clone();
+        let session = Arc::new(
+            TeamSession::start(
+                make_team(),
+                repo_dyn,
+                Arc::new(NullBroadcaster),
+                backend_path(),
+                empty_task_manager(),
+                port.clone(),
+                noop_cancellation_port(),
+                noop_projection_store(),
+                "user-test".into(),
+                Weak::<TeamSessionService>::new(),
+            )
+            .await
+            .unwrap(),
+        );
+        register_test_event_loop(&session, "worker-1");
+
+        let stale = enqueue_agent_message(&session, "worker-1", "lead-1", "stale instruction").await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("first turn should start");
+        let slot = session.work_coordinator.slot_snapshot("worker-1").unwrap();
+        assert_eq!(
+            TeamRunManager::slot_payload(&slot).active_message_ids,
+            vec![stale.clone()],
+            "the slot payload names the message the running turn carries"
+        );
+        enqueue_agent_message(&session, "worker-1", "lead-1", "fresh instruction").await;
+
+        let response = session.withdraw_message(&stale).await.unwrap();
+        assert_eq!(response.outcome, aionui_api_types::TeamWithdrawOutcome::Stopped);
+        assert!(
+            !repo
+                .state
+                .lock()
+                .unwrap()
+                .messages
+                .iter()
+                .any(|message| message.id == stale)
+        );
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("the queued message should start the next turn");
+        let prompts = port.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 2);
+        let next = &prompts[1];
+        let notes_at = next
+            .find("## Withdrawn Messages")
+            .expect("ignore note in the next wake");
+        let new_at = next.find("## New Messages").expect("new messages section");
+        assert!(notes_at < new_at, "the note comes before the new messages");
+        assert!(next[notes_at..new_at].contains("stale instruction"));
+        assert!(next[new_at..].contains("fresh instruction"));
+        assert!(!next[new_at..].contains("stale instruction"));
+        assert!(
+            session.take_withdrawn_notes("worker-1").is_none(),
+            "the note is used once"
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn withdraw_leaves_read_user_and_shutdown_messages_alone() {
+        let (session, repo) = start_session_with(empty_task_manager()).await;
+        let read = enqueue_agent_message(&session, "lead-1", "worker-1", "already handled").await;
+        session
+            .mailbox
+            .mark_read_batch("t1", std::slice::from_ref(&read))
+            .await
+            .unwrap();
+        let user = session.send_message("from the user", None).await.unwrap();
+        let shutdown = session
+            .mailbox
+            .write(
+                "t1",
+                "worker-1",
+                "lead-1",
+                MailboxMessageType::ShutdownRequest,
+                "stop",
+                None,
+            )
+            .await
+            .unwrap();
+
+        let response = session.withdraw_message(&read).await.unwrap();
+        assert_eq!(response.outcome, aionui_api_types::TeamWithdrawOutcome::AlreadyHandled);
+        assert!(session.withdraw_message(&user.message_id).await.is_err());
+        assert!(session.withdraw_message(&shutdown.id).await.is_err());
+        assert!(session.withdraw_message("missing").await.is_err());
+        assert_eq!(repo.state.lock().unwrap().messages.len(), 3, "nothing was deleted");
+        session.stop();
+    }
+
+    // ── Questions to the user (team_ask_user) ───────────────────────
+
+    fn question(text: &str, options: &[&str]) -> aionui_api_types::TeamQuestionPrompt {
+        aionui_api_types::TeamQuestionPrompt {
+            question: text.into(),
+            header: String::new(),
+            options: options
+                .iter()
+                .map(|label| aionui_api_types::TeamQuestionOption {
+                    label: (*label).into(),
+                    description: String::new(),
+                })
+                .collect(),
+            multiple: false,
+        }
+    }
+
+    /// Starts an ask on the lead and waits until it is pending.
+    async fn ask_in_background(
+        session: &Arc<TeamSession>,
+        questions: Vec<aionui_api_types::TeamQuestionPrompt>,
+    ) -> (tokio::task::JoinHandle<Result<String, TeamError>>, String) {
+        let asking = session.clone();
+        let handle = tokio::spawn(async move { asking.ask_user("lead-1", questions).await });
+        for _ in 0..200 {
+            if let Some(pending) = session.pending_questions().first() {
+                return (handle, pending.id.clone());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("question never became pending");
+    }
+
+    #[tokio::test]
+    async fn ask_user_waits_for_the_answer_and_returns_it_to_the_model() {
+        let session = start_session_arc().await;
+        let (handle, id) = ask_in_background(&session, vec![question("Which DB?", &["SQLite", "Postgres"])]).await;
+        assert_eq!(session.pending_questions()[0].conversation_id, "c1");
+        assert!(!handle.is_finished(), "the tool call blocks until the user answers");
+
+        session
+            .answer_question(&id, vec![vec!["Postgres".into(), "  ".into()]])
+            .unwrap();
+
+        let result: serde_json::Value = serde_json::from_str(&handle.await.unwrap().unwrap()).unwrap();
+        assert_eq!(result["status"], "answered");
+        assert_eq!(result["answers"][0]["answer"], serde_json::json!(["Postgres"]));
+        assert!(session.pending_questions().is_empty());
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn ask_user_reports_a_dismissal_and_rejects_a_second_reply() {
+        let session = start_session_arc().await;
+        let (handle, id) = ask_in_background(&session, vec![question("Ship it?", &["Yes", "No"])]).await;
+
+        session.dismiss_question(&id).unwrap();
+        let result: serde_json::Value = serde_json::from_str(&handle.await.unwrap().unwrap()).unwrap();
+        assert_eq!(result["status"], "dismissed");
+        assert!(session.answer_question(&id, vec![vec!["Yes".into()]]).is_err());
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn an_empty_answer_is_refused_and_the_question_stays() {
+        let session = start_session_arc().await;
+        let (handle, id) = ask_in_background(&session, vec![question("Name?", &[])]).await;
+
+        assert!(session.answer_question(&id, vec![vec!["   ".into()]]).is_err());
+        assert_eq!(session.pending_questions().len(), 1);
+        session.cancel_questions_for_slot("lead-1");
+        let result: serde_json::Value = serde_json::from_str(&handle.await.unwrap().unwrap()).unwrap();
+        assert_eq!(result["status"], "cancelled");
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn stopping_the_slot_cancels_only_its_questions() {
+        let session = start_session_arc().await;
+        let (lead_handle, _) = ask_in_background(&session, vec![question("Lead question", &["A"])]).await;
+
+        session.cancel_questions_for_slot("worker-1");
+        assert_eq!(
+            session.pending_questions().len(),
+            1,
+            "another slot's stop leaves it alone"
+        );
+        session.cancel_questions_for_slot("lead-1");
+
+        let result: serde_json::Value = serde_json::from_str(&lead_handle.await.unwrap().unwrap()).unwrap();
+        assert_eq!(result["status"], "cancelled");
+        assert!(session.pending_questions().is_empty());
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_tool_call_takes_its_question_away() {
+        let session = start_session_arc().await;
+        let (handle, _) = ask_in_background(&session, vec![question("Still there?", &["Yes"])]).await;
+
+        handle.abort();
+        let _ = handle.await;
+
+        assert!(session.pending_questions().is_empty());
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn ask_user_rejects_invalid_questions_without_waiting() {
+        let session = start_session_arc().await;
+        assert!(session.ask_user("lead-1", Vec::new()).await.is_err());
+        assert!(session.ask_user("lead-1", vec![question("  ", &["A"])]).await.is_err());
+        assert!(session.pending_questions().is_empty());
         session.stop();
     }
 }

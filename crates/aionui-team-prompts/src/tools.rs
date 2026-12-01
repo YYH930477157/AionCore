@@ -89,6 +89,7 @@ mod tests {
                 ("team_rename_agent".to_owned(), TeamToolPermission::LeadOnly),
                 ("team_clear_agent_context".to_owned(), TeamToolPermission::LeadOnly),
                 ("team_shutdown_agent".to_owned(), TeamToolPermission::LeadOnly),
+                ("team_ask_user".to_owned(), TeamToolPermission::LeadOnly),
             ]
         );
     }

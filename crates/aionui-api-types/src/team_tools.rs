@@ -35,6 +35,16 @@ real assistant_id values, names, backends, descriptions, and skills.\n\nUse this
 team_spawn_agent when you need the exact assistant_id for a teammate. Do NOT guess from backend \
 names like claude/codex/gemini — only use assistant_id values returned here.";
 
+pub const TEAM_ASK_USER_DESCRIPTION: &str = "Ask the user one or more questions and wait for the answer. Use it when you need a decision or clarification only the user can give: choosing between approaches, approving a plan or the teammate lineup, or filling in a missing requirement.
+
+Usage notes:
+- The user sees a dialog with your options and can always type their own answer, so do not add an \"Other\" option.
+- Give 2-4 short options per question. If you recommend one, put it first and end its label with \"(Recommended)\".
+- Set multiple=true when several options may be picked together.
+- Ask everything you need in one call instead of several calls in a row.
+- Do not ask what the conversation, the task board or the code already answers, and do not use it to report results.
+- Your turn waits until the user answers. The result lists each question with the chosen answers; if the user dismisses the dialog, end your turn and wait for their next message.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TeamToolPermission {
@@ -78,6 +88,7 @@ pub enum TeamToolName {
     TeamRenameAgent,
     TeamClearAgentContext,
     TeamShutdownAgent,
+    TeamAskUser,
 }
 
 impl TeamToolName {
@@ -96,6 +107,7 @@ impl TeamToolName {
             Self::TeamRenameAgent => "team_rename_agent",
             Self::TeamClearAgentContext => "team_clear_agent_context",
             Self::TeamShutdownAgent => "team_shutdown_agent",
+            Self::TeamAskUser => "team_ask_user",
         }
     }
 
@@ -114,6 +126,7 @@ impl TeamToolName {
             "team_rename_agent" => Self::TeamRenameAgent,
             "team_clear_agent_context" => Self::TeamClearAgentContext,
             "team_shutdown_agent" => Self::TeamShutdownAgent,
+            "team_ask_user" => Self::TeamAskUser,
             _ => return None,
         })
     }
@@ -567,6 +580,51 @@ fn tool_specs() -> Vec<TeamToolSpec> {
             when: "Shut down teammate",
             input_summary: "slot_id, optional reason",
         },
+        TeamToolSpec {
+            name: TeamToolName::TeamAskUser,
+            permission: TeamToolPermission::LeadOnly,
+            description: TEAM_ASK_USER_DESCRIPTION,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "questions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 4,
+                        "description": "Questions to ask, in order",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "question": { "type": "string", "description": "The complete question" },
+                                "header": { "type": "string", "description": "Very short label shown above the question (max 30 characters)" },
+                                "options": {
+                                    "type": "array",
+                                    "maxItems": 6,
+                                    "description": "Choices to click; the user can always type their own answer instead",
+                                    "items": {
+                                        "type": "object",
+                                        "additionalProperties": false,
+                                        "properties": {
+                                            "label": { "type": "string", "description": "Display text (1-5 words)" },
+                                            "description": { "type": "string", "description": "What choosing this means" }
+                                        },
+                                        "required": ["label"]
+                                    }
+                                },
+                                "multiple": { "type": "boolean", "description": "Allow picking more than one option" }
+                            },
+                            "required": ["question", "options"]
+                        }
+                    }
+                },
+                "required": ["questions"]
+            }),
+            cli_command: &["ask-user"],
+            when: "Ask the user to decide",
+            input_summary: "questions[{question, header, options[{label, description}], multiple}]",
+        },
     ]
 }
 
@@ -578,7 +636,7 @@ mod tests {
     #[test]
     fn descriptor_count_and_names_are_unique() {
         let descriptors = team_tool_descriptors();
-        assert_eq!(descriptors.len(), 13);
+        assert_eq!(descriptors.len(), 14);
         let names = descriptors
             .iter()
             .map(|descriptor| descriptor.name.as_str())
@@ -614,6 +672,7 @@ mod tests {
             ("team_rename_agent", vec!["rename-agent"]),
             ("team_clear_agent_context", vec!["clear-agent-context"]),
             ("team_shutdown_agent", vec!["shutdown-agent"]),
+            ("team_ask_user", vec!["ask-user"]),
         ];
         for (tool, path) in cases {
             assert_eq!(cli_command_for_tool(tool), Some(path.as_slice()));
@@ -633,6 +692,7 @@ mod tests {
         assert!(!names.contains(&"team_clear_agent_context".to_owned()));
         assert!(!names.contains(&"team_shutdown_agent".to_owned()));
         assert!(!names.contains(&"team_interrupt_agent".to_owned()));
+        assert!(!names.contains(&"team_ask_user".to_owned()));
         assert!(names.contains(&"team_read_messages".to_owned()));
         assert!(names.contains(&"team_send_message".to_owned()));
     }

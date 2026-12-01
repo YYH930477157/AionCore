@@ -15,7 +15,8 @@ use aionui_api_types::{
     TeamContextResetResponse, TeamContextResetRuntimeStatus, TeamContextResetStatus, TeamInterruptAgentResponse,
     TeamMailboxMessageResponse, TeamMemberExtras, TeamResponse, TeamRunAckResponse, TeamRunStateResponse,
     TeamSessionBinding, TeamSessionPhase, TeamSessionStatus, TeamSessionStatusPayload, TeamTaskResponse, TeamToolCall,
-    TeamToolContextResponse, TeamToolErrorCode, TeamToolErrorPayload, TeamToolTransport, WebSocketMessage,
+    TeamToolContextResponse, TeamToolErrorCode, TeamToolErrorPayload, TeamToolTransport, TeamUserQuestionResponse,
+    TeamWithdrawMessageResponse, WebSocketMessage,
 };
 use aionui_common::{AgentKillReason, ConversationStatus, TimestampMs, generate_id, now_ms};
 use aionui_db::models::TeamRow;
@@ -2553,6 +2554,60 @@ impl TeamSessionService {
         self.published_session(team_id)?
             .interrupt_agent_from_user(slot_id, &message, files, request.reason, request.queued_policy)
             .await
+    }
+
+    /// Backs `team_ask_user`: waits until the user answers in the UI.
+    pub async fn ask_user(
+        &self,
+        team_id: &str,
+        caller_slot_id: &str,
+        questions: Vec<aionui_api_types::TeamQuestionPrompt>,
+    ) -> Result<String, TeamError> {
+        self.published_session(team_id)?
+            .ask_user(caller_slot_id, questions)
+            .await
+    }
+
+    /// Questions team members are waiting on. Empty when the team has no live
+    /// session (a question never outlives its session).
+    pub async fn list_questions(
+        &self,
+        user_id: &str,
+        team_id: &str,
+    ) -> Result<Vec<TeamUserQuestionResponse>, TeamError> {
+        self.load_owned_team(user_id, team_id).await?;
+        Ok(self
+            .published_session(team_id)
+            .map(|session| session.pending_questions())
+            .unwrap_or_default())
+    }
+
+    pub async fn answer_question(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        question_id: &str,
+        answers: Vec<Vec<String>>,
+    ) -> Result<(), TeamError> {
+        self.load_owned_team(user_id, team_id).await?;
+        self.published_session(team_id)?.answer_question(question_id, answers)
+    }
+
+    pub async fn dismiss_question(&self, user_id: &str, team_id: &str, question_id: &str) -> Result<(), TeamError> {
+        self.load_owned_team(user_id, team_id).await?;
+        self.published_session(team_id)?.dismiss_question(question_id)
+    }
+
+    /// Withdraw an unread mailbox message before its recipient acts on it.
+    pub async fn withdraw_message(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        message_id: &str,
+    ) -> Result<TeamWithdrawMessageResponse, TeamError> {
+        self.load_owned_team(user_id, team_id).await?;
+        self.ensure_session_inner(team_id, Some(user_id)).await?;
+        self.published_session(team_id)?.withdraw_message(message_id).await
     }
 
     fn published_session(&self, team_id: &str) -> Result<Arc<TeamSession>, TeamError> {

@@ -666,7 +666,13 @@ impl SlotWorkCoordinator {
             observed_count += 1;
         }
         let batch_id = active.batch.batch_id.clone();
+        let slot_snapshot = (observed_count > 0)
+            .then(|| Self::slot_snapshot_locked(&state, slot_id))
+            .flatten();
         drop(state);
+        if slot_snapshot.is_some() {
+            self.publish_slot_work_snapshot(slot_snapshot);
+        }
         debug!(
             team_id = %self.team_id,
             session_generation = %self.session_generation,
@@ -990,6 +996,60 @@ impl SlotWorkCoordinator {
         drop(state);
         self.publish_slot_work_snapshot(slot_snapshot);
         terminal_message_ids
+    }
+
+    /// Withdraw one mailbox message from `slot_id`'s work. Queued intents that
+    /// own it are cancelled here; when the active batch carries or has read it,
+    /// nothing changes and the batch is returned for the caller to cancel
+    /// together with its turn.
+    pub(crate) fn withdraw_message(&self, slot_id: &str, message_id: &str) -> WithdrawPlan {
+        let mut state = self.lock_state();
+        let Some(slot) = state.slots.get(slot_id) else {
+            return WithdrawPlan::Unowned;
+        };
+        if let Some(active) = &slot.active
+            && (active.batch.mailbox_message_ids.iter().any(|id| id == message_id)
+                || active.batch.observed_message_ids.iter().any(|id| id == message_id))
+        {
+            return WithdrawPlan::Active {
+                batch: Box::new(active.batch.clone()),
+                turn_id: active.turn_id.clone(),
+            };
+        }
+        let queued_ids = slot.queued_ids().cloned().collect::<Vec<_>>();
+        let mut cancelled_ids = Vec::new();
+        for intent_id in queued_ids {
+            let Some(intent) = state.intents.get_mut(&intent_id) else {
+                continue;
+            };
+            if intent.mailbox_message_id.as_deref() != Some(message_id) {
+                continue;
+            }
+            intent.state = WorkIntentState::Cancelled {
+                classification: "user_withdrew",
+            };
+            cancelled_ids.push(intent_id);
+        }
+        let slot = state.slots.get_mut(slot_id).expect("withdraw slot exists");
+        slot.known_unread_message_ids.remove(message_id);
+        slot.delivery_failure_counts.remove(message_id);
+        if cancelled_ids.is_empty() {
+            return WithdrawPlan::Unowned;
+        }
+        for intent_id in &cancelled_ids {
+            slot.remove_queued(intent_id);
+        }
+        let slot_snapshot = Self::slot_snapshot_locked(&state, slot_id);
+        drop(state);
+        self.publish_slot_work_snapshot(slot_snapshot);
+        info!(
+            team_id = %self.team_id,
+            session_generation = %self.session_generation,
+            slot_id,
+            cancelled_intent_count = cancelled_ids.len(),
+            "team queued message withdrawn"
+        );
+        WithdrawPlan::Queued
     }
 
     pub(crate) fn cancel_run(&self, team_run_id: &str) -> CancelRunWorkResult {

@@ -295,7 +295,10 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         on_started: Some(on_started),
     };
 
-    let outcome = match ctx.turn_port.run_agent_turn(request).await {
+    let turn_result = ctx.turn_port.run_agent_turn(request).await;
+    // A question only lives as long as the turn that asked it.
+    ctx.session.cancel_questions_for_slot(&ctx.slot_id);
+    let outcome = match turn_result {
         Ok(outcome) => outcome,
         Err(error) if !started_seen.load(Ordering::SeqCst) && is_retryable_start_skip(&error) => {
             ctx.session.work_coordinator().retry_start(&batch, "already_running");

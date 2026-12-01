@@ -448,6 +448,20 @@ impl ITeamRepository for SqliteTeamRepository {
         Ok(())
     }
 
+    async fn delete_unread_message(&self, user_id: &str, team_id: &str, id: &str) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "DELETE FROM mailbox \
+             WHERE team_id = ? AND id = ? AND read = 0 \
+               AND EXISTS (SELECT 1 FROM teams t WHERE t.id = mailbox.team_id AND t.user_id = ?)",
+        )
+        .bind(team_id)
+        .bind(id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     // ── Tasks ────────────────────────────────────────────────────────
 
     async fn create_task(&self, user_id: &str, row: &TeamTaskRow) -> Result<(), DbError> {

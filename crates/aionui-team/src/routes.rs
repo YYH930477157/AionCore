@@ -15,7 +15,7 @@ use aionui_api_types::{
     SendAgentMessageRequest, SendTeamMessageRequest, SetConfigOptionRequest, SetConfigOptionResponse, SetModeRequest,
     SetModelRequest, TeamActivityPageResponse, TeamAgentResponse, TeamContextResetAvailability,
     TeamContextResetResponse, TeamInterruptAgentResponse, TeamListResponse, TeamMailboxMessageResponse, TeamResponse,
-    TeamRunAckResponse, TeamRunStateResponse, TeamTaskResponse,
+    TeamRunAckResponse, TeamRunStateResponse, TeamTaskResponse, TeamUserQuestionResponse, TeamWithdrawMessageResponse,
 };
 use aionui_auth::CurrentUser;
 use aionui_common::ApiError;
@@ -182,6 +182,16 @@ pub fn team_routes(state: TeamRouterState) -> Router {
         .route("/api/teams/{id}", get(get_team).delete(remove_team))
         .route("/api/teams/{id}/run-state", get(get_run_state))
         .route("/api/teams/{id}/mailbox", get(list_mailbox))
+        .route(
+            "/api/teams/{id}/mailbox/{message_id}/withdraw",
+            post(withdraw_mailbox_message),
+        )
+        .route("/api/teams/{id}/questions", get(list_questions))
+        .route("/api/teams/{id}/questions/{question_id}/answer", post(answer_question))
+        .route(
+            "/api/teams/{id}/questions/{question_id}/dismiss",
+            post(dismiss_question),
+        )
         .route("/api/teams/{id}/tasks", get(list_tasks))
         .route("/api/teams/{id}/activity", get(list_activity))
         .route("/api/teams/{id}/name", axum::routing::patch(rename_team))
@@ -403,6 +413,18 @@ struct AgentPathParams {
 }
 
 #[derive(serde::Deserialize)]
+struct QuestionPathParams {
+    id: String,
+    question_id: String,
+}
+
+#[derive(serde::Deserialize)]
+struct MailboxMessagePathParams {
+    id: String,
+    message_id: String,
+}
+
+#[derive(serde::Deserialize)]
 struct RunPathParams {
     id: String,
     team_run_id: String,
@@ -543,6 +565,53 @@ async fn interrupt_agent(
     let response = state
         .service
         .interrupt_agent(&user.id, &params.id, &params.slot_id, req)
+        .await?;
+    Ok(Json(ApiResponse::ok(response)))
+}
+
+async fn list_questions(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<Vec<TeamUserQuestionResponse>>>, ApiError> {
+    let questions = state.service.list_questions(&user.id, &id).await?;
+    Ok(Json(ApiResponse::ok(questions)))
+}
+
+async fn answer_question(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(params): Path<QuestionPathParams>,
+    body: Result<Json<aionui_api_types::AnswerTeamQuestionRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<()>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    state
+        .service
+        .answer_question(&user.id, &params.id, &params.question_id, req.answers)
+        .await?;
+    Ok(Json(ApiResponse::success()))
+}
+
+async fn dismiss_question(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(params): Path<QuestionPathParams>,
+) -> Result<Json<ApiResponse<()>>, ApiError> {
+    state
+        .service
+        .dismiss_question(&user.id, &params.id, &params.question_id)
+        .await?;
+    Ok(Json(ApiResponse::success()))
+}
+
+async fn withdraw_mailbox_message(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(params): Path<MailboxMessagePathParams>,
+) -> Result<Json<ApiResponse<TeamWithdrawMessageResponse>>, ApiError> {
+    let response = state
+        .service
+        .withdraw_message(&user.id, &params.id, &params.message_id)
         .await?;
     Ok(Json(ApiResponse::ok(response)))
 }

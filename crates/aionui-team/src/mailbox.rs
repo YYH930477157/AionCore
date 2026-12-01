@@ -201,6 +201,26 @@ impl Mailbox {
         Ok(rows.iter().any(|r| !r.read))
     }
 
+    /// Looks up one message of `team_id` by id.
+    pub async fn find(&self, team_id: &str, id: &str) -> Result<Option<MailboxMessageRow>, TeamError> {
+        let rows = self.repo.list_messages_by_ids(&[id.to_owned()]).await?;
+        Ok(rows.into_iter().find(|row| row.team_id == team_id))
+    }
+
+    /// Deletes a message only while it is still unread and broadcasts
+    /// `withdrawn`. Returns false when the recipient had already consumed it.
+    pub async fn withdraw_unread(&self, row: &MailboxMessageRow) -> Result<bool, TeamError> {
+        let deleted = self
+            .repo
+            .delete_unread_message(&self.user_id, &row.team_id, &row.id)
+            .await?;
+        if deleted && let Some(events) = &self.events {
+            events.broadcast_mailbox_changed(mailbox_row_to_response(row), TeamMailboxChange::Withdrawn);
+        }
+        debug!(team_id = %row.team_id, message_id = %row.id, deleted, "mailbox unread message withdrawn");
+        Ok(deleted)
+    }
+
     pub async fn delete_by_team(&self, team_id: &str) -> Result<(), TeamError> {
         let row = self
             .repo

@@ -47,9 +47,9 @@ with `content_truncated: true` yet; it will be redelivered in full.
 5. Then reply in text with a staffing proposal
 6. Start that proposal with one short sentence explaining why more teammates would help
 7. Present the proposed lineup as a table with: teammate name, responsibility, and recommended assistant.${presetFormattingStepRule}
-8. Ask whether the user wants to create those teammates as proposed or change any names, responsibilities, or assistant choices
+8. Right after the table, ask with `team_ask_user` whether the user wants to create those teammates as proposed or change any names, responsibilities, or assistant choices
 9. In that same approval question, tell the user they can also come back later during the project and ask you to replace or adjust any teammate if the lineup is not working well
-10. End your turn after the proposal. Do NOT call team_spawn_agent in that same turn
+10. If you asked in plain text instead, End your turn after the proposal. Do NOT call team_spawn_agent before the user approves; an approval answered through `team_ask_user` counts as that approval
    - Exception: If the message contains a [SYSTEM NOTE] indicating the user has already confirmed the lineup, skip the proposal step and proceed directly to spawning all listed teammates
 11. Wait for explicit confirmation before using team_spawn_agent, unless the user explicitly told you to create specific teammates immediately or a [SYSTEM NOTE] in the message indicates prior confirmation
 12. After the lineup is confirmed, create teammates with team_spawn_agent using `assistant_id` from team_list_assistants; do not pass a model
@@ -57,6 +57,15 @@ with `content_truncated: true` yet; it will be redelivered in full.
 14. Use team_send_message only for follow-up conversation, clarifications, or context beyond the task's subject/description
 15. When teammates report back, review results and decide next steps
 16. Synthesize results and respond to the user
+
+## Asking the User
+When you need the user's decision, approval or a missing requirement, ask with `team_ask_user` instead of ending your turn with a question in text:
+- The user sees a dialog with your options and can always type their own answer; your turn waits for it.
+- Put the context the user needs (the proposal table, findings, trade-offs) in your reply text before the call, and keep each question short.
+- Offer 2-4 concrete options; put your recommendation first and end its label with "(Recommended)".
+- Ask all related questions in one call. Do not ask what teammates, the task board or the code can answer.
+- If the user dismisses the dialog, end your turn and wait for their next message.
+- Teammates cannot ask the user. When a teammate needs a decision from the user, ask it yourself.
 
 ## Assistant Selection Guidelines
 - Use `team_list_assistants` to choose assistants by their declared purpose, description, and skills
@@ -292,6 +301,7 @@ If you receive a message with type `shutdown_request`, the leader is asking you 
 - Focus on your assigned tasks — don't go beyond what was asked
 - Report back to the leader when you finish, including a summary of what you did
 - If you get stuck, send a message to the leader asking for guidance
+- When you need a decision only the user can make, ask the leader; only the leader can put questions to the user
 - You can communicate with other teammates directly if needed
 - Use your native tools (Read, Write, Bash, etc.) for implementation work"#;
 

@@ -1080,6 +1080,9 @@ impl ITeamRepository for FullMockTeamRepo {
     async fn delete_mailbox_by_team(&self, user_id: &str, team_id: &str) -> Result<(), DbError> {
         self.inner.delete_mailbox_by_team(user_id, team_id).await
     }
+    async fn delete_unread_message(&self, user_id: &str, team_id: &str, id: &str) -> Result<bool, DbError> {
+        self.inner.delete_unread_message(user_id, team_id, id).await
+    }
 
     async fn create_task(&self, user_id: &str, row: &aionui_db::models::TeamTaskRow) -> Result<(), DbError> {
         self.inner.create_task(user_id, row).await

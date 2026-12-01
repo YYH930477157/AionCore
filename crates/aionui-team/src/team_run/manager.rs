@@ -301,6 +301,18 @@ impl TeamRunManager {
                 RuntimeConstraint::SessionStopped => Some(TeamSlotBlockedReason::SessionStopped),
             },
             team_run_id: slot.team_run_id.clone(),
+            active_message_ids: slot
+                .active_batch
+                .as_ref()
+                .map(|batch| {
+                    batch
+                        .mailbox_message_ids
+                        .iter()
+                        .chain(&batch.observed_message_ids)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 

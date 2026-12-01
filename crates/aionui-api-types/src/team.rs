@@ -400,6 +400,106 @@ pub enum TeamInterruptOutcome {
     CompletedRace,
 }
 
+/// What withdrawing an unread mailbox message did.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamWithdrawOutcome {
+    /// The message was still waiting and never reached the recipient.
+    Withdrawn,
+    /// The recipient had started on it; that turn was stopped and the other
+    /// messages it carried went back to the queue.
+    Stopped,
+    /// The recipient's turn ended before the withdrawal landed, so it may
+    /// already have acted on the message.
+    AlreadyHandled,
+}
+
+/// Models sometimes send `null` for an optional text field.
+fn null_as_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn null_as_false<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// One clickable choice of a question a team member asks the user.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamQuestionOption {
+    pub label: String,
+    #[serde(
+        default,
+        deserialize_with = "null_as_empty",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub description: String,
+}
+
+/// One question of a `team_ask_user` call.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamQuestionPrompt {
+    pub question: String,
+    #[serde(
+        default,
+        deserialize_with = "null_as_empty",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub header: String,
+    #[serde(default)]
+    pub options: Vec<TeamQuestionOption>,
+    #[serde(
+        default,
+        alias = "multiSelect",
+        alias = "multi_select",
+        deserialize_with = "null_as_false"
+    )]
+    pub multiple: bool,
+}
+
+/// A question set waiting for the user (`GET /api/teams/{id}/questions`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamUserQuestionResponse {
+    pub id: String,
+    pub team_id: String,
+    pub slot_id: String,
+    pub conversation_id: String,
+    pub questions: Vec<TeamQuestionPrompt>,
+    pub created_at: TimestampMs,
+}
+
+/// How a question set left (or entered) the pending list.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamQuestionChange {
+    Asked,
+    Answered,
+    Dismissed,
+    /// The asking turn ended (stopped, failed, session closed) before an answer.
+    Cancelled,
+}
+
+/// Payload of `team.questionChanged`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamQuestionChangedPayload {
+    pub team_id: String,
+    pub question: TeamUserQuestionResponse,
+    pub change: TeamQuestionChange,
+}
+
+/// Body of `POST /api/teams/{id}/questions/{question_id}/answer`: one list of
+/// chosen labels (or typed text) per question, in question order.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnswerTeamQuestionRequest {
+    pub answers: Vec<Vec<String>>,
+}
+
+/// Response of `POST /api/teams/{id}/mailbox/{message_id}/withdraw`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamWithdrawMessageResponse {
+    pub message_id: String,
+    pub outcome: TeamWithdrawOutcome,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TeamRunTargetRole {
@@ -498,6 +598,10 @@ pub struct TeamSlotWorkPayload {
     pub active_turn_slow_threshold_ms: Option<u64>,
     pub blocked_reason: Option<TeamSlotBlockedReason>,
     pub team_run_id: Option<String>,
+    /// Unread mailbox rows the running turn was given or has read. Withdrawing
+    /// one of these stops the turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_message_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -884,6 +988,8 @@ pub enum TeamMailboxChange {
     Created,
     /// An existing message was marked as read.
     Read,
+    /// The user withdrew an unread message; it was deleted.
+    Withdrawn,
 }
 
 /// Kind of task change carried by `team.taskChanged`.
@@ -1791,6 +1897,7 @@ mod tests {
             active_turn_slow_threshold_ms: Some(600_000),
             blocked_reason: None,
             team_run_id: Some("run-1".into()),
+            active_message_ids: Vec::new(),
         }
     }
 

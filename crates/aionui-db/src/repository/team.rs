@@ -144,6 +144,10 @@ pub trait ITeamRepository: Send + Sync {
     /// Deletes all mailbox messages belonging to a team.
     async fn delete_mailbox_by_team(&self, user_id: &str, team_id: &str) -> Result<(), DbError>;
 
+    /// Deletes one message only while it is still unread. Returns whether a row
+    /// was deleted, so a message the recipient already consumed is left alone.
+    async fn delete_unread_message(&self, user_id: &str, team_id: &str, id: &str) -> Result<bool, DbError>;
+
     // ── Tasks ────────────────────────────────────────────────────────
 
     /// Creates a new task.

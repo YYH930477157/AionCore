@@ -540,8 +540,26 @@ pub(crate) async fn dispatch_tool(
         }
         "team_list_assistants" => exec_list_assistants(arguments, service, team_id).await,
         "team_describe_assistant" => exec_describe_assistant(arguments, service, team_id).await,
+        "team_ask_user" => exec_ask_user(arguments, service, team_id, caller_slot_id).await,
         _ => Err(ToolCallError::from_message(format!("Unknown tool: {tool_name}"))),
     }
+}
+
+async fn exec_ask_user(
+    args: &Value,
+    service: &Weak<TeamSessionService>,
+    team_id: &str,
+    caller_slot_id: &str,
+) -> Result<String, ToolCallError> {
+    let input: super::tools::AskUserInput = serde_json::from_value(args.clone())
+        .map_err(|e| ToolCallError::from_message(format!("Invalid params: {e}")))?;
+    let service = service
+        .upgrade()
+        .ok_or_else(|| ToolCallError::from_message("Team service not available"))?;
+    service
+        .ask_user(team_id, caller_slot_id, input.questions)
+        .await
+        .map_err(|e| ToolCallError::from_message(e.to_string()))
 }
 
 async fn exec_list_assistants(
@@ -1833,6 +1851,7 @@ mod tests {
                 active_turn_slow_threshold_ms: None,
                 blocked_reason: None,
                 team_run_id: Some("run-1".into()),
+                active_message_ids: Vec::new(),
             },
         }])
         .unwrap();

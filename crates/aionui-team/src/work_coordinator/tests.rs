@@ -1239,3 +1239,76 @@ fn command_during_running_batch_queues_without_preemption() {
     assert!(second.is_command);
     assert_eq!(second.mailbox_message_ids, vec!["c2"]);
 }
+
+#[test]
+fn withdraw_cancels_the_queued_message_and_keeps_the_rest() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    enqueue(&coordinator, WorkSource::McpSendMessage, "stale");
+    enqueue(&coordinator, WorkSource::McpSendMessage, "fresh");
+
+    assert_eq!(coordinator.withdraw_message("lead-1", "stale"), WithdrawPlan::Queued);
+
+    let snapshot = coordinator.slot_snapshot("lead-1").expect("slot exists");
+    assert_eq!(snapshot.queued_background_count, 1);
+    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+        panic!("the other message must stay queued");
+    };
+    assert_eq!(batch.mailbox_message_ids, vec!["fresh"]);
+}
+
+#[test]
+fn withdraw_returns_the_active_batch_without_touching_it() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    enqueue(&coordinator, WorkSource::McpSendMessage, "stale");
+    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+        panic!("message must be claimable");
+    };
+    assert_eq!(coordinator.mark_started(&batch, "turn-1"), StartCommitResult::Accepted);
+
+    let plan = coordinator.withdraw_message("lead-1", "stale");
+    assert_eq!(
+        plan,
+        WithdrawPlan::Active {
+            batch: Box::new(batch.clone()),
+            turn_id: Some("turn-1".into()),
+        }
+    );
+    assert!(coordinator.is_active_batch(&batch, Some("turn-1")));
+}
+
+#[test]
+fn withdraw_sees_messages_the_running_turn_has_read() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    enqueue(&coordinator, WorkSource::McpSendMessage, "first");
+    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+        panic!("message must be claimable");
+    };
+    coordinator.mark_started(&batch, "turn-1");
+    coordinator.observe_messages("lead-1", &batch.batch_id, &["read-mid-turn".to_owned()]);
+
+    assert!(matches!(
+        coordinator.withdraw_message("lead-1", "read-mid-turn"),
+        WithdrawPlan::Active { .. }
+    ));
+    let snapshot = coordinator.slot_snapshot("lead-1").expect("slot exists");
+    let active = snapshot.active_batch.expect("turn still active");
+    assert_eq!(active.observed_message_ids, vec!["read-mid-turn"]);
+}
+
+#[test]
+fn withdraw_of_a_message_no_intent_owns_is_unowned() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    enqueue(&coordinator, WorkSource::McpSendMessage, "other");
+
+    assert_eq!(
+        coordinator.withdraw_message("lead-1", "signal-row"),
+        WithdrawPlan::Unowned
+    );
+    assert_eq!(coordinator.withdraw_message("missing-slot", "x"), WithdrawPlan::Unowned);
+    let snapshot = coordinator.slot_snapshot("lead-1").expect("slot exists");
+    assert_eq!(snapshot.queued_background_count, 1);
+}
