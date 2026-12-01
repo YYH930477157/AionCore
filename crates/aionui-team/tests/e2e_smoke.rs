@@ -274,6 +274,30 @@ async fn smoke_agent_crash_recovery() {
 // TeamMcpServer), so it runs in CI today.
 
 #[tokio::test]
+async fn smoke_team_send_message_refuses_a_message_to_yourself() {
+    let env = setup_team_with_lead().await;
+    let mut stream = mcp_connect(&env, &env.lead_slot_id).await;
+
+    // A lead once reported its finished work to itself; the row stayed unread
+    // forever and the user never saw the report.
+    let resp = mcp_call(
+        &mut stream,
+        30,
+        "team_send_message",
+        json!({ "to": env.lead_slot_id, "message": "business overview written" }),
+    )
+    .await;
+    assert!(is_error_response(&resp), "a message to yourself must fail: {resp}");
+    assert!(
+        resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cannot send a team message to yourself"),
+        "unexpected error: {resp}"
+    );
+}
+
+#[tokio::test]
 async fn smoke_mcp_tool_execution_not_noop() {
     let env = setup_team_with_lead().await;
     let mut stream = mcp_connect(&env, &env.lead_slot_id).await;

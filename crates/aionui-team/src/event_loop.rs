@@ -416,8 +416,8 @@ async fn finalize_scheduler_turn(ctx: &AgentLoopContext) {
             "scheduler turn finalization failed"
         ),
     }
-    // The lead's wake for this turn's messages was held until now.
-    ctx.session.release_deferred_lead_wake(&ctx.slot_id);
+    // Recipients of this turn's messages were held until now.
+    ctx.session.release_deferred_wakes(&ctx.slot_id);
 }
 
 async fn finalize_failed_delivery(ctx: &AgentLoopContext, batch: &WorkBatch, failure: &BatchFailureResult) {

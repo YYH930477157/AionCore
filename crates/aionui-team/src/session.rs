@@ -147,8 +147,8 @@ pub struct TeamSession {
     /// Per lead slot: teammates that ended their turns while their messages to
     /// the lead were still queued. The next wake names them (see `finished_turns`).
     finished_notes: Mutex<HashMap<String, Vec<String>>>,
-    /// Lead wakes held back until the sending teammate's turn ends (see `lead_wake`).
-    deferred_lead_wakes: Arc<lead_wake::DeferredLeadWakes>,
+    /// Recipient wakes held back until the sending teammate's turn ends (see `turn_wake`).
+    deferred_wakes: Arc<turn_wake::DeferredWakes>,
     /// Questions members asked the user that wait for an answer (see `questions`).
     questions: Mutex<questions::PendingQuestions>,
 }
@@ -265,7 +265,7 @@ impl TeamSession {
             recovery_scan_completed: AtomicBool::new(false),
             withdrawn_notes: Mutex::new(HashMap::new()),
             finished_notes: Mutex::new(HashMap::new()),
-            deferred_lead_wakes: Arc::default(),
+            deferred_wakes: Arc::default(),
             questions: Mutex::new(HashMap::new()),
         })
     }
@@ -896,6 +896,7 @@ impl TeamSession {
     ) -> Result<AgentMessageQueueResult, TeamError> {
         let to_agent = self.scheduler.get_agent(to_slot_id).await?;
         let from_agent = self.scheduler.get_agent(from_slot_id).await?;
+        let sender_is_teammate = from_agent.role != TeammateRole::Lead;
         // Agent-triggered delivery: lazily wake a dormant teammate. On failure
         // notify the leader so it can re-delegate the work.
         self.ensure_member_runtime_lazy(to_slot_id, true).await?;
@@ -961,13 +962,14 @@ impl TeamSession {
         }
 
         let commit = self.commit_persisted_enqueue(&lease, mailbox_message.id).await?;
-        let lead_wake_deferred = if to_agent.role == TeammateRole::Lead && from_slot_id != to_slot_id {
+        if to_agent.role == TeammateRole::Lead && from_slot_id != to_slot_id {
             self.scheduler.note_lead_report(from_slot_id);
-            self.defer_lead_wake(from_slot_id, to_slot_id)
-        } else {
-            false
-        };
-        if !lead_wake_deferred {
+        }
+        // A teammate's messages reach their recipients once per turn; the lead's go out at once.
+        let wake_deferred = sender_is_teammate
+            && from_slot_id != to_slot_id
+            && self.defer_wake_until_sender_turn_ends(from_slot_id, to_slot_id);
+        if !wake_deferred {
             self.event_loops.notify(to_slot_id);
         }
         Ok(AgentMessageQueueResult {
@@ -2742,8 +2744,8 @@ async fn cleanup_stale_attach(
 }
 
 mod finished_turns;
-mod lead_wake;
 mod questions;
+mod turn_wake;
 mod withdraw;
 
 #[cfg(test)]
@@ -5166,12 +5168,106 @@ mod tests {
             .unwrap();
 
         tokio::time::timeout(
-            lead_wake::LEAD_WAKE_DEFER_MAX + std::time::Duration::from_secs(2),
+            turn_wake::TURN_WAKE_DEFER_MAX + std::time::Duration::from_secs(2),
             started_rx.recv(),
         )
         .await
         .expect("the lead wakes after the hold limit although the worker is still running");
         assert!(port.prompts.lock().unwrap()[1].contains("blocked: which baud rate?"));
+        release_tx.send(()).unwrap();
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn a_teammate_s_messages_to_another_teammate_arrive_together_when_its_turn_ends() {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let port = Arc::new(RecordingFirstTurnBlockingPort {
+            prompts: Mutex::new(Vec::new()),
+            started_tx,
+            first_release_rx: Mutex::new(Some(release_rx)),
+        });
+        let (session, _repo) = session_with_lead_loop(port.clone()).await;
+        session
+            .scheduler()
+            .add_agent(&TeamAgent {
+                slot_id: "verifier-1".into(),
+                name: "Verifier".into(),
+                role: TeammateRole::Teammate,
+                conversation_id: "c-verifier".into(),
+                backend: "acp".into(),
+                model: "claude".into(),
+                assistant_id: None,
+                status: None,
+                conversation_type: None,
+                cli_path: None,
+            })
+            .await;
+        register_test_event_loop(&session, "verifier-1");
+        start_blocked_worker_turn(&session, &mut started_rx).await;
+
+        session
+            .send_agent_message_from_agent("worker-1", "verifier-1", "verdict 1: checked", None)
+            .await
+            .unwrap();
+        session
+            .send_agent_message_from_agent("worker-1", "verifier-1", "verdict 2: also checked", None)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            port.prompts.lock().unwrap().len(),
+            1,
+            "the verifier is not woken mid-turn"
+        );
+
+        release_tx.send(()).unwrap();
+        let mut verifier_prompt = None;
+        for _ in 0..40 {
+            if let Some(prompt) = port
+                .prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|prompt| prompt.contains("verdict 1: checked"))
+            {
+                verifier_prompt = Some(prompt.clone());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let prompt = verifier_prompt.expect("the verifier wakes when the worker's turn ends");
+        assert!(
+            prompt.contains("verdict 2: also checked"),
+            "both messages in one verifier turn"
+        );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn the_lead_s_messages_go_out_at_once_while_it_is_in_a_turn() {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let port = Arc::new(RecordingFirstTurnBlockingPort {
+            prompts: Mutex::new(Vec::new()),
+            started_tx,
+            first_release_rx: Mutex::new(Some(release_rx)),
+        });
+        let (session, _repo) = session_with_lead_loop(port.clone()).await;
+        register_test_event_loop(&session, "worker-1");
+        enqueue_agent_message(&session, "lead-1", "worker-1", "report: done").await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("the lead's turn should start");
+
+        session
+            .send_agent_message_from_agent("lead-1", "worker-1", "task: check the tamper flag", None)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_millis(500), started_rx.recv())
+            .await
+            .expect("dispatching starts the expert at once");
         release_tx.send(()).unwrap();
         session.stop();
     }

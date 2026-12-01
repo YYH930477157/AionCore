@@ -857,6 +857,14 @@ async fn exec_send_message(
             .await
             .map_err(ToolCallError::from_message)?
     };
+    // A message to yourself is never delivered (a wake skips the slot's own
+    // rows), so it would sit unread forever while its content is lost.
+    if resolved_to == caller_slot_id {
+        return Err(ToolCallError::from_message(
+            "You cannot send a team message to yourself; nobody would receive it. To tell the user something, \
+             write it in your reply. To reach a teammate, use its slot_id from team_members.",
+        ));
+    }
 
     let service = service
         .upgrade()
