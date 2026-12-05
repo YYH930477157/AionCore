@@ -600,24 +600,52 @@ mod tests {
             ("woody-meter-lead", "zh-CN", "和用户确认需求，这是唯一一次确认。"),
             ("woody-meter-lead", "en-US", "There is no third round"),
             ("woody-meter-lead", "zh-CN", "没有第三轮"),
-            ("woody-meter-lead", "en-US", "with `confirm_requirements` set to those numbers"),
+            (
+                "woody-meter-lead",
+                "en-US",
+                "with `confirm_requirements` set to those numbers",
+            ),
             ("woody-meter-lead", "zh-CN", "`confirm_requirements` 填这些编号"),
             // A live lead numbered two listed requirements as one R1.
-            ("woody-meter-lead", "en-US", "give each its own number and never merge them"),
+            (
+                "woody-meter-lead",
+                "en-US",
+                "give each its own number and never merge them",
+            ),
             ("woody-meter-lead", "zh-CN", "不要把几条合成一个编号"),
             // A live lead put the change into evaluation tasks; the engine now refuses those writes.
-            ("woody-meter-lead", "en-US", "never create an \"evaluate and implement\" evaluation task"),
+            (
+                "woody-meter-lead",
+                "en-US",
+                "never create an \"evaluate and implement\" evaluation task",
+            ),
             ("woody-meter-lead", "zh-CN", "不要建“评估并实施”这样的评估任务"),
-            ("woody-meter-lead", "en-US", "Every code change goes through a task that carries the requirement number"),
+            (
+                "woody-meter-lead",
+                "en-US",
+                "Every code change goes through a task that carries the requirement number",
+            ),
             ("woody-meter-lead", "zh-CN", "改代码都要通过带需求编号的任务"),
             // Members read the user's own words; the check reports concerns; the user reviews.
-            ("woody-meter-lead", "en-US", "keep the values in your tasks the same as the user's words"),
+            (
+                "woody-meter-lead",
+                "en-US",
+                "keep the values in your tasks the same as the user's words",
+            ),
             ("woody-meter-lead", "zh-CN", "任务里的数值要和用户的原话一致"),
-            ("woody-meter-lead", "en-US", "with what the user should know before accepting"),
+            (
+                "woody-meter-lead",
+                "en-US",
+                "with what the user should know before accepting",
+            ),
             ("woody-meter-lead", "zh-CN", "写进 `concerns`"),
             ("woody-meter-lead", "en-US", "The user accepts in the overview"),
             ("woody-meter-lead", "zh-CN", "用户在总览里验收"),
-            ("woody-meter-lead", "en-US", "List first every change with no precedent in the code."),
+            (
+                "woody-meter-lead",
+                "en-US",
+                "List first every change with no precedent in the code.",
+            ),
             ("woody-meter-lead", "zh-CN", "没有先例的新做法列在最前"),
         ] {
             let rule = reg

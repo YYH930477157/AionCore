@@ -1430,11 +1430,31 @@ async fn requirement_confirmations_roundtrip_update_and_enforce_user_isolation()
     assert_eq!(rows[0].reopened_at, Some(200));
 
     // Another user can neither read nor write them.
-    assert!(repo.list_requirement_confirmations("user-b", "t-c").await.unwrap().is_empty());
+    assert!(
+        repo.list_requirement_confirmations("user-b", "t-c")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(repo.upsert_requirement_confirmation("user-b", &row).await.is_err());
-    repo.delete_requirement_confirmations_by_team("user-b", "t-c").await.unwrap();
-    assert_eq!(repo.list_requirement_confirmations("user-a", "t-c").await.unwrap().len(), 1);
+    repo.delete_requirement_confirmations_by_team("user-b", "t-c")
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.list_requirement_confirmations("user-a", "t-c")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 
-    repo.delete_requirement_confirmations_by_team("user-a", "t-c").await.unwrap();
-    assert!(repo.list_requirement_confirmations("user-a", "t-c").await.unwrap().is_empty());
+    repo.delete_requirement_confirmations_by_team("user-a", "t-c")
+        .await
+        .unwrap();
+    assert!(
+        repo.list_requirement_confirmations("user-a", "t-c")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
