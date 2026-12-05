@@ -12,6 +12,7 @@ use crate::events::{
     TEAM_RUN_ACCEPTED_EVENT, TEAM_RUN_CANCELLED_EVENT, TEAM_RUN_COMPLETED_EVENT, TEAM_RUN_FAILED_EVENT,
     TEAM_RUN_STARTED_EVENT, TEAM_RUN_UPDATED_EVENT, TeamEventEmitter,
 };
+use crate::governance::TeamGovernanceRegistry;
 use crate::work_coordinator::{
     CausalBinding, CoordinatorSnapshot, EnqueueRequest, RunBinding, RunCausalityPort, RunWorkSummary,
     RuntimeConstraint, SlotPhase, SlotWorkSnapshot,
@@ -46,6 +47,7 @@ impl TeamRunRecord {
 pub struct TeamRunManager {
     team_id: String,
     emitter: Arc<TeamEventEmitter>,
+    governance: Option<Arc<TeamGovernanceRegistry>>,
     state: Mutex<Option<TeamRunRecord>>,
 }
 
@@ -54,8 +56,14 @@ impl TeamRunManager {
         Self {
             team_id,
             emitter,
+            governance: None,
             state: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_governance(mut self, governance: Arc<TeamGovernanceRegistry>) -> Self {
+        self.governance = Some(governance);
+        self
     }
 
     pub(crate) fn bind_user_enqueue(&self, target_slot_id: &str, target_role: TeamRunTargetRole) -> RunBinding {
@@ -295,8 +303,23 @@ impl TeamRunManager {
             starting_batch_count: summary.starting_batch_count,
             running_batch_count: summary.running_batch_count,
             active_enqueue_lease_count: summary.active_enqueue_lease_count,
-            slot_work: summary.slots.iter().map(Self::slot_payload).collect(),
+            slot_work: summary
+                .slots
+                .iter()
+                .map(|slot| self.enriched_slot_payload(slot))
+                .collect(),
         }
+    }
+
+    pub(crate) fn enriched_slot_payload(&self, slot: &SlotWorkSnapshot) -> TeamSlotWorkPayload {
+        let mut payload = Self::slot_payload(slot);
+        if let Some(gov) = &self.governance {
+            let (steps, input, output) = gov.slot_metrics(&self.team_id, &slot.slot_id);
+            payload.turn_step_count = steps;
+            payload.session_input_tokens = input;
+            payload.session_output_tokens = output;
+        }
+        payload
     }
 
     pub(crate) fn slot_payload(slot: &SlotWorkSnapshot) -> TeamSlotWorkPayload {
@@ -341,6 +364,9 @@ impl TeamRunManager {
                         .collect()
                 })
                 .unwrap_or_default(),
+            turn_step_count: None,
+            session_input_tokens: None,
+            session_output_tokens: None,
         }
     }
 
@@ -388,7 +414,7 @@ impl RunCausalityPort for TeamRunManager {
     fn publish_slot_work(&self, snapshot: SlotWorkSnapshot) {
         self.emitter.broadcast_slot_work(TeamSlotWorkChangedPayload {
             team_id: self.team_id.clone(),
-            slot_work: Self::slot_payload(&snapshot),
+            slot_work: self.enriched_slot_payload(&snapshot),
         });
     }
 }

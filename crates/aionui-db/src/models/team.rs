@@ -22,6 +22,67 @@ pub struct TeamRow {
     pub project_id: Option<String>,
     /// Workspace folder binding; NULL until bound/backfilled.
     pub folder_id: Option<String>,
+    /// Optional JSON-serialized `TeamGuardrails` (migration 047).
+    #[serde(default)]
+    pub guardrails_json: Option<String>,
+}
+
+/// Row mapping for the `team_batches` table (Convoy batch orchestration).
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct TeamBatchRow {
+    pub id: String,
+    pub team_id: String,
+    pub status: String,
+    pub max_concurrent_workers: i64,
+    pub created_at: TimestampMs,
+    pub updated_at: TimestampMs,
+}
+
+/// Row mapping for the `team_requirement_confirmations` table: the user's confirmation of one
+/// requirement key of a team.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct TeamRequirementConfirmationRow {
+    pub team_id: String,
+    pub req_key: String,
+    /// Confirmation rounds the lead asked (at most two before the requirement counts as confirmed).
+    pub rounds: i64,
+    /// When the user confirmed; `None` while the requirement is not confirmed.
+    pub confirmed_at: Option<TimestampMs>,
+    /// The requirement's rework count when the user last confirmed it; the rework limit counts from here.
+    pub rework_base: i64,
+    /// JSON list of the confirmation rounds: what the lead asked and what the user answered
+    /// (migration 049).
+    pub record_json: String,
+    /// When the user accepted the finished change; `None` while it is not accepted.
+    pub accepted_at: Option<TimestampMs>,
+    /// The user accepted although the check did not pass.
+    pub accepted_waived: bool,
+    /// When the user last sent the finished change back for changes.
+    pub reopened_at: Option<TimestampMs>,
+    pub created_at: TimestampMs,
+    pub updated_at: TimestampMs,
+}
+
+/// Row mapping for the `team_requirements` table inside a Convoy batch.
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct TeamRequirementRow {
+    pub id: String,
+    pub batch_id: String,
+    pub team_id: String,
+    pub req_key: String,
+    pub title: String,
+    pub stage: String,
+    /// JSON array of slot_ids.
+    pub owner_slots: String,
+    pub rework_cycles: i64,
+    /// JSON array of task IDs.
+    pub task_ids: String,
+    /// JSON array of `TeamStructuredHandoff`.
+    pub handoffs_json: String,
+    /// JSON array of exclusive resource lock names.
+    pub resource_locks_json: String,
+    pub created_at: TimestampMs,
+    pub updated_at: TimestampMs,
 }
 
 /// Row mapping for the `mailbox` table.
@@ -88,6 +149,7 @@ mod tests {
             updated_at: 0,
             project_id: None,
             folder_id: None,
+            guardrails_json: None,
         };
         let parsed: Vec<serde_json::Value> = serde_json::from_str(&row.agents).expect("agents should be valid JSON");
         assert!(parsed.is_empty());

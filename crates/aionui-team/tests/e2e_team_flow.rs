@@ -669,6 +669,7 @@ fn two_agents() -> Vec<TeamAgent> {
             status: None,
             conversation_type: None,
             cli_path: None,
+            write_policy: None,
         },
         TeamAgent {
             slot_id: "worker-1".into(),
@@ -681,6 +682,7 @@ fn two_agents() -> Vec<TeamAgent> {
             status: None,
             conversation_type: None,
             cli_path: None,
+            write_policy: None,
         },
     ]
 }
@@ -762,6 +764,7 @@ async fn setup_session_with_turn_recorder_inner(
         lead_agent_id: Some("lead-1".into()),
         created_at: 1000,
         updated_at: 1000,
+        guardrails: None,
     };
 
     let session = TeamSession::start(
@@ -820,6 +823,7 @@ async fn setup_session_with_runtime_ports(
         lead_agent_id: Some("lead-1".into()),
         created_at: 1000,
         updated_at: 1000,
+        guardrails: None,
     };
 
     let session = TeamSession::start(
@@ -934,13 +938,14 @@ async fn s1a_mcp_server_starts_and_tools_available() {
     let resp = tcp_recv(&mut stream).await;
 
     let tools = resp["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 14, "expected exactly 14 MCP tools, got {}", tools.len());
+    assert_eq!(tools.len(), 15, "expected exactly 15 MCP tools, got {}", tools.len());
 
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"team_read_messages"), "missing team_read_messages");
     assert!(names.contains(&"team_send_message"), "missing team_send_message");
     assert!(names.contains(&"team_members"), "missing team_members");
     assert!(names.contains(&"team_task_create"), "missing team_task_create");
+    assert!(names.contains(&"team_submit_handoff"), "missing team_submit_handoff");
     assert!(names.contains(&"team_list_assistants"), "missing team_list_assistants");
     assert!(
         !names.contains(&"team_list_models"),
@@ -1241,6 +1246,7 @@ async fn s4_dynamic_agent_added_then_finish_propagates() {
         status: None,
         conversation_type: None,
         cli_path: None,
+        write_policy: None,
     };
 
     // Insert a recording agent for the new conversation
@@ -1513,6 +1519,7 @@ async fn s7_team_members_reflects_dynamic_roster() {
         status: None,
         conversation_type: None,
         cli_path: None,
+        write_policy: None,
     };
     session.add_agent(&new_agent).await;
 

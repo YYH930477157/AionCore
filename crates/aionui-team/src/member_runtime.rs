@@ -514,6 +514,10 @@ impl MemberRuntimeRegistry {
         }
     }
 
+    pub(crate) fn is_session_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
     pub(crate) fn stop(&self) -> bool {
         let mut entries = self.lock_entries();
         if self.stopped.swap(true, Ordering::AcqRel) {

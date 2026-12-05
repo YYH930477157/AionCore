@@ -36,6 +36,7 @@ mod skill_delivery;
 mod skill_runtime;
 mod system;
 mod team;
+mod team_governance;
 mod team_mcp;
 mod team_tools;
 mod websocket;
@@ -221,14 +222,23 @@ pub use team::{
     TeamUserQuestionResponse, TeamWithdrawMessageResponse, TeamWithdrawOutcome, TeammateMessagePayload,
     assistant_mcp_binding_fingerprint,
 };
+pub use team_governance::{
+    GrantSharedWriteRequest, ReleaseOnboardingBarrierRequest, TeamBatchState, TeamBatchStatus,
+    TeamConfirmationExchange, TeamConfirmationRound, TeamGuardrailLevel, TeamGuardrailMetric, TeamGuardrailSource,
+    TeamGuardrailTriggeredPayload, TeamGuardrails, TeamHandoffStatus, TeamMemberWritePolicy,
+    TeamOnboardingBarrierState, TeamOnboardingBarrierStatus, TeamPolicyViolationOwner, TeamPolicyViolationPayload,
+    TeamPolicyViolationReason, TeamProtectedRegion, TeamRequirementDecision, TeamRequirementItem,
+    TeamRequirementReviewRequest, TeamRequirementStage, TeamStructuredHandoff, TeamWatchdogAlertKind,
+    TeamWatchdogAlertPayload,
+};
 pub use team_mcp::{TEAM_MCP_SERVER_NAME, TeamMcpStdioConfig};
 pub use team_tools::{
     TEAM_ASK_USER_DESCRIPTION, TEAM_DESCRIBE_ASSISTANT_DESCRIPTION, TEAM_LIST_ASSISTANTS_DESCRIPTION,
-    TEAM_SPAWN_AGENT_DESCRIPTION, TEAM_TOOLS_SCHEMA_VERSION, TeamToolCall, TeamToolCliEnvelope, TeamToolCliMeta,
-    TeamToolContextResponse, TeamToolDescriptor, TeamToolErrorCode, TeamToolErrorPayload, TeamToolName,
-    TeamToolPermission, TeamToolRole, TeamToolRuntimeCallRequest, TeamToolRuntimeCallResponse, TeamToolTransport,
-    cli_command_for_tool, team_tool_descriptor, team_tool_descriptors, team_tool_descriptors_for_role,
-    tool_name_for_cli_path,
+    TEAM_SPAWN_AGENT_DESCRIPTION, TEAM_TOOL_GUIDANCE_CLASSIFICATION, TEAM_TOOLS_SCHEMA_VERSION, TeamToolCall,
+    TeamToolCliEnvelope, TeamToolCliMeta, TeamToolContextResponse, TeamToolDescriptor, TeamToolErrorCode,
+    TeamToolErrorPayload, TeamToolName, TeamToolPermission, TeamToolRole, TeamToolRuntimeCallRequest,
+    TeamToolRuntimeCallResponse, TeamToolTransport, cli_command_for_tool, team_tool_descriptor, team_tool_descriptors,
+    team_tool_descriptors_for_role, tool_name_for_cli_path,
 };
 pub use websocket::WebSocketMessage;
 

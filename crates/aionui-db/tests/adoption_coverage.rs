@@ -26,6 +26,9 @@ const PARENT_SCOPED: &[(&str, &str, &str)] = &[
     ("cron_job_runs", "job_id", "cron_jobs"),
     ("mailbox", "team_id", "teams"),
     ("messages", "conversation_id", "conversations"),
+    ("team_batches", "team_id", "teams"),
+    ("team_requirement_confirmations", "team_id", "teams"),
+    ("team_requirements", "team_id", "teams"),
     ("team_tasks", "team_id", "teams"),
 ];
 

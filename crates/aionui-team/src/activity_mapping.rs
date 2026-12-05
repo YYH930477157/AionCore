@@ -8,6 +8,7 @@ use aionui_db::PageDirection;
 use aionui_db::models::{MailboxMessageRow, TeamTaskRow};
 use tracing::warn;
 
+use crate::orchestration::TeamTaskOrchestrationMeta;
 use crate::types::TeamTask;
 
 /// Maps a `mailbox` row to its read-only response DTO.
@@ -45,6 +46,7 @@ pub fn mailbox_row_to_response(row: &MailboxMessageRow) -> TeamMailboxMessageRes
 ///
 /// `metadata` is intentionally dropped (not exposed by the v1 activity view).
 pub fn task_to_response(task: &TeamTask) -> TeamTaskResponse {
+    let meta = TeamTaskOrchestrationMeta::from_metadata(task.metadata.as_ref());
     TeamTaskResponse {
         id: task.id.clone(),
         team_id: task.team_id.clone(),
@@ -54,6 +56,12 @@ pub fn task_to_response(task: &TeamTask) -> TeamTaskResponse {
         owner: task.owner.clone(),
         blocked_by: task.blocked_by.clone(),
         blocks: task.blocks.clone(),
+        requirement_key: meta.requirement_key,
+        kind: meta.kind,
+        batch_id: meta.batch_id,
+        delivery_stage: meta.delivery_stage,
+        handoff: meta.handoff,
+        resource_locks: (!meta.resource_locks.is_empty()).then_some(meta.resource_locks),
         created_at: task.created_at,
         updated_at: task.updated_at,
     }

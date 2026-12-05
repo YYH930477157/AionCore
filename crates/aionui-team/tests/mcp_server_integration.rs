@@ -49,6 +49,7 @@ fn make_agents() -> Vec<TeamAgent> {
             status: None,
             conversation_type: None,
             cli_path: None,
+            write_policy: None,
         },
         TeamAgent {
             slot_id: "worker-1".into(),
@@ -61,6 +62,7 @@ fn make_agents() -> Vec<TeamAgent> {
             status: None,
             conversation_type: None,
             cli_path: None,
+            write_policy: None,
         },
     ]
 }
@@ -248,8 +250,9 @@ async fn mc1_correct_token_connects() {
     send_request(&mut stream, &req).await;
     let resp = read_response(&mut stream).await;
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 15);
     let names: Vec<&str> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
+    assert!(names.contains(&"team_submit_handoff"));
     assert!(!names.contains(&"team_list_models"));
 
     env.server.stop();
@@ -310,18 +313,19 @@ async fn mc3_no_token_rejected() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn tools_list_returns_all_14_tools() {
+async fn tools_list_returns_all_15_tools() {
     let env = setup().await;
     let mut stream = connect_and_init(env.server.port(), "test-token-123", "lead-1").await;
 
     let names = list_tools(&mut stream, 10).await;
-    assert_eq!(names.len(), 14);
+    assert_eq!(names.len(), 15);
     assert!(names.contains(&"team_ask_user".to_owned()));
 
     assert!(names.contains(&"team_read_messages".to_owned()));
     assert!(names.contains(&"team_send_message".to_owned()));
     assert!(names.contains(&"team_spawn_agent".to_owned()));
     assert!(names.contains(&"team_task_create".to_owned()));
+    assert!(names.contains(&"team_submit_handoff".to_owned()));
     assert!(names.contains(&"team_task_update".to_owned()));
     assert!(names.contains(&"team_task_list".to_owned()));
     assert!(names.contains(&"team_members".to_owned()));
@@ -762,6 +766,83 @@ async fn ttl2_task_list_empty() {
 }
 
 #[tokio::test]
+async fn ttc3_create_refuses_an_owner_who_is_not_a_member() {
+    let env = setup().await;
+    let mut stream = connect_and_init(env.server.port(), "test-token-123", "lead-1").await;
+
+    // A lead once spliced two slot ids into one owner; the task then waited with nobody to wake.
+    let resp = call_tool(
+        &mut stream,
+        2,
+        "team_task_create",
+        json!({"subject": "Task A", "owner": "worker-1lead-1"}),
+    )
+    .await;
+
+    assert!(is_error_response(&resp), "an unknown owner must be refused: {resp}");
+    let text = extract_text(&resp);
+    assert!(text.contains("worker-1lead-1"), "names the bad owner: {text}");
+    assert!(text.contains("Worker (slot_id worker-1)"), "lists the members: {text}");
+    // Marked as guidance, so the stdio bridge shows the agent this text instead of a generic error.
+    assert_eq!(
+        resp["result"]["structuredContent"]["details"]["classification"],
+        aionui_api_types::TEAM_TOOL_GUIDANCE_CLASSIFICATION,
+        "{resp}"
+    );
+    assert!(list_tasks_with_args(&mut stream, 3, json!({})).await.is_empty());
+
+    env.server.stop();
+}
+
+#[tokio::test]
+async fn ttc4_create_accepts_a_member_name_as_owner() {
+    let env = setup().await;
+    let mut stream = connect_and_init(env.server.port(), "test-token-123", "lead-1").await;
+
+    create_task(&mut stream, 2, "Task A", Some(" worker ")).await;
+
+    let tasks = list_tasks_with_args(&mut stream, 3, json!({})).await;
+    assert_eq!(tasks[0]["owner"], "worker-1");
+
+    env.server.stop();
+}
+
+#[tokio::test]
+async fn ttu1_reassign_refuses_an_unknown_owner_and_keeps_the_task() {
+    let env = setup().await;
+    let mut stream = connect_and_init(env.server.port(), "test-token-123", "lead-1").await;
+    let task_id = create_task(&mut stream, 2, "Task A", Some("worker-1")).await;
+
+    let resp = call_tool(
+        &mut stream,
+        3,
+        "team_task_update",
+        json!({"task_id": task_id, "owner": "worker-9"}),
+    )
+    .await;
+    assert!(is_error_response(&resp), "an unknown owner must be refused: {resp}");
+    assert_eq!(
+        list_tasks_with_args(&mut stream, 4, json!({})).await[0]["owner"],
+        "worker-1"
+    );
+
+    let resp = call_tool(
+        &mut stream,
+        5,
+        "team_task_update",
+        json!({"task_id": task_id, "owner": "Leader"}),
+    )
+    .await;
+    assert!(!is_error_response(&resp), "a member name is accepted: {resp}");
+    assert_eq!(
+        list_tasks_with_args(&mut stream, 6, json!({})).await[0]["owner"],
+        "lead-1"
+    );
+
+    env.server.stop();
+}
+
+#[tokio::test]
 async fn ttl1_task_list_after_create() {
     let env = setup().await;
     let mut stream = connect_and_init(env.server.port(), "test-token-123", "lead-1").await;
@@ -782,7 +863,7 @@ async fn ttl3_task_list_empty_args_still_returns_full_board() {
     let env = setup().await;
     let mut stream = connect_and_init(env.server.port(), "test-token-123", "lead-1").await;
     let keep_id = create_task(&mut stream, 2, "Keep", Some("worker-1")).await;
-    let deleted_id = create_task(&mut stream, 3, "Deleted", Some("worker-2")).await;
+    let deleted_id = create_task(&mut stream, 3, "Deleted", Some("lead-1")).await;
     update_task_status(&mut stream, 4, &deleted_id, "deleted").await;
 
     let tasks = list_tasks_with_args(&mut stream, 5, json!({})).await;

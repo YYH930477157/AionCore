@@ -15,6 +15,31 @@ impl TeammateManager {
             .await
     }
 
+    pub async fn create_task_with_metadata(
+        &self,
+        subject: &str,
+        description: Option<&str>,
+        owner: Option<&str>,
+        blocked_by: &[String],
+        metadata: Option<serde_json::Value>,
+    ) -> Result<crate::types::TeamTask, TeamError> {
+        self.task_board
+            .create_task_with_metadata(&self.team_id, subject, description, owner, blocked_by, metadata)
+            .await
+    }
+
+    pub async fn submit_handoff(
+        &self,
+        task_id: &str,
+        next_status: crate::types::TaskStatus,
+        handoff: aionui_api_types::TeamStructuredHandoff,
+        handoff_message: Option<&aionui_db::models::MailboxMessageRow>,
+    ) -> Result<(crate::types::TeamTask, Vec<crate::types::TeamTask>), TeamError> {
+        self.task_board
+            .submit_handoff(&self.team_id, task_id, next_status, handoff, handoff_message)
+            .await
+    }
+
     pub async fn update_task(
         &self,
         task_id: &str,

@@ -281,7 +281,21 @@ pub(super) async fn build(
         }
     }
 
-    let agent = AionrsAgentManager::new(ctx.conversation_id, ctx.workspace, config, resume_session).await?;
+    let agent = AionrsAgentManager::new(
+        ctx.conversation_id.clone(),
+        ctx.workspace.clone(),
+        config,
+        resume_session,
+    )
+    .await?;
+    if let Some(guard) = deps.tool_guard.as_ref() {
+        let bound = Arc::new(crate::pre_tool_guard::BoundConversationToolGuard::new(
+            ctx.conversation_id,
+            ctx.workspace,
+            guard.clone(),
+        ));
+        agent.set_pre_tool_guard(bound).await;
+    }
     Ok(AgentInstance::Aionrs(Arc::new(agent)))
 }
 

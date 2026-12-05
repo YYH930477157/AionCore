@@ -30,6 +30,16 @@ pub(super) enum QuestionReply {
     Dismissed,
 }
 
+/// How a question set left the pending list, as the asking tool call sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AskReply {
+    /// One list of chosen labels or typed text per question, in question order.
+    Answered(Vec<Vec<String>>),
+    Dismissed,
+    /// The turn that asked was stopped.
+    Cancelled,
+}
+
 pub(super) struct PendingQuestion {
     question: TeamUserQuestionResponse,
     reply: oneshot::Sender<QuestionReply>,
@@ -91,6 +101,15 @@ fn normalize_questions(questions: Vec<TeamQuestionPrompt>) -> Result<Vec<TeamQue
         .collect()
 }
 
+/// The tool result the model reads for `reply`.
+pub(crate) fn reply_result(questions: &[TeamQuestionPrompt], reply: &AskReply) -> Value {
+    match reply {
+        AskReply::Answered(answers) => answered_result(questions, answers),
+        AskReply::Dismissed => json!({ "status": "dismissed", "summary": DISMISSED_NOTE }),
+        AskReply::Cancelled => json!({ "status": "cancelled", "summary": CANCELLED_NOTE }),
+    }
+}
+
 /// The tool result the model reads after the user answered.
 fn answered_result(questions: &[TeamQuestionPrompt], answers: &[Vec<String>]) -> Value {
     let pairs = questions
@@ -133,6 +152,19 @@ impl TeamSession {
     /// Show the questions to the user and wait for the answer. Returns the
     /// tool result as JSON text.
     pub async fn ask_user(&self, slot_id: &str, questions: Vec<TeamQuestionPrompt>) -> Result<String, TeamError> {
+        let (asked, reply) = self.ask_user_raw(slot_id, questions, Vec::new()).await?;
+        Ok(reply_result(&asked, &reply).to_string())
+    }
+
+    /// Show the questions to the user and wait. Returns the questions as shown
+    /// (trimmed) and the reply. `confirm_requirements` marks the last question
+    /// as the confirmation of those requirements in the UI.
+    pub(crate) async fn ask_user_raw(
+        &self,
+        slot_id: &str,
+        questions: Vec<TeamQuestionPrompt>,
+        confirm_requirements: Vec<String>,
+    ) -> Result<(Vec<TeamQuestionPrompt>, AskReply), TeamError> {
         let questions = normalize_questions(questions)?;
         let agent = self.scheduler.get_agent(slot_id).await?;
         let question = TeamUserQuestionResponse {
@@ -141,6 +173,7 @@ impl TeamSession {
             slot_id: slot_id.to_owned(),
             conversation_id: agent.conversation_id,
             questions,
+            confirm_requirements,
             created_at: now_ms(),
         };
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -164,12 +197,12 @@ impl TeamSession {
             question_count = question.questions.len(),
             "team member asked the user"
         );
-        let result = match reply_rx.await {
-            Ok(QuestionReply::Answered(answers)) => answered_result(&question.questions, &answers),
-            Ok(QuestionReply::Dismissed) => json!({ "status": "dismissed", "summary": DISMISSED_NOTE }),
-            Err(_) => json!({ "status": "cancelled", "summary": CANCELLED_NOTE }),
+        let reply = match reply_rx.await {
+            Ok(QuestionReply::Answered(answers)) => AskReply::Answered(answers),
+            Ok(QuestionReply::Dismissed) => AskReply::Dismissed,
+            Err(_) => AskReply::Cancelled,
         };
-        Ok(result.to_string())
+        Ok((question.questions, reply))
     }
 
     /// Questions still waiting for the user, oldest first.

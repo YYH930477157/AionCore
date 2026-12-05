@@ -55,6 +55,9 @@ pub struct AgentFactoryDeps {
     /// Per-conversation tokens authenticating the permission hook's callback.
     /// Shared with the HTTP endpoint that answers those callbacks.
     pub antigravity_hook_tokens: Arc<crate::antigravity_hook::HookTokenRegistry>,
+    /// Optional pre-tool guard consulted before embedded `aionrs` agents execute
+    /// tool calls (used by team governance write-scope enforcement).
+    pub tool_guard: Option<Arc<dyn crate::pre_tool_guard::ConversationToolGuard>>,
 }
 
 /// Build a production agent factory that dispatches to concrete agent types.

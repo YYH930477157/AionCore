@@ -21,6 +21,7 @@ pub mod manager;
 pub mod mcp_resolve;
 pub mod media;
 pub(crate) mod persistence;
+pub mod pre_tool_guard;
 pub mod protocol;
 pub mod registry;
 pub mod routes;
@@ -60,6 +61,7 @@ pub use idle_scanner::{
 };
 pub use manager::acp::RequiredFullAutoApplication;
 pub use persistence::AcpSessionSyncService;
+pub use pre_tool_guard::{ConversationToolGuard, ToolGuardDecision};
 pub use protocol::error::AcpError;
 pub use protocol::events::AgentStreamEvent;
 pub use protocol::send_error::AgentSendError;

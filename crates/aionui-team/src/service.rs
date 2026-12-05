@@ -9,14 +9,14 @@ use std::sync::{Arc, RwLock, Weak};
 use aionui_ai_agent::{ActiveLeaseRegistry, AgentError, AgentInstance, IWorkerTaskManager, IdleCleanupCoordinator};
 use aionui_api_types::ChatFileRef;
 use aionui_api_types::{
-    AddAgentRequest, AssistantMcpBindingChanged, CreateTeamRequest, GetConfigOptionsResponse,
-    InterruptTeamAgentRequest, SetConfigOptionRequest, SetConfigOptionResponse, TeamActivityCursor,
-    TeamActivityPageResponse, TeamAgentResponse, TeamAgentRuntimeStatus, TeamContextResetAvailability,
-    TeamContextResetResponse, TeamContextResetRuntimeStatus, TeamContextResetStatus, TeamInterruptAgentResponse,
-    TeamMailboxMessageResponse, TeamMemberExtras, TeamResponse, TeamRunAckResponse, TeamRunStateResponse,
-    TeamSessionBinding, TeamSessionPhase, TeamSessionStatus, TeamSessionStatusPayload, TeamTaskResponse, TeamToolCall,
-    TeamToolContextResponse, TeamToolErrorCode, TeamToolErrorPayload, TeamToolTransport, TeamUserQuestionResponse,
-    TeamWithdrawMessageResponse, WebSocketMessage,
+    AddAgentRequest, AssistantMcpBindingChanged, CreateTeamRequest, GetConfigOptionsResponse, GrantSharedWriteRequest,
+    InterruptTeamAgentRequest, ReleaseOnboardingBarrierRequest, SetConfigOptionRequest, SetConfigOptionResponse,
+    TeamActivityCursor, TeamActivityPageResponse, TeamAgentResponse, TeamAgentRuntimeStatus, TeamBatchState,
+    TeamContextResetAvailability, TeamContextResetResponse, TeamContextResetRuntimeStatus, TeamContextResetStatus,
+    TeamGuardrails, TeamInterruptAgentResponse, TeamMailboxMessageResponse, TeamMemberExtras, TeamResponse,
+    TeamRunAckResponse, TeamRunStateResponse, TeamSessionBinding, TeamSessionPhase, TeamSessionStatus,
+    TeamSessionStatusPayload, TeamTaskResponse, TeamToolCall, TeamToolContextResponse, TeamToolErrorCode,
+    TeamToolErrorPayload, TeamToolTransport, TeamUserQuestionResponse, TeamWithdrawMessageResponse, WebSocketMessage,
 };
 use aionui_common::{AgentKillReason, ConversationStatus, TimestampMs, generate_id, now_ms};
 use aionui_db::models::TeamRow;
@@ -39,6 +39,7 @@ use crate::event_loop::{AgentLoopContext, EventLoopRegistrationError};
 use crate::events::{
     TEAM_CREATED_EVENT, TEAM_REMOVED_EVENT, TEAM_RENAMED_EVENT, TEAM_SESSION_STATUS_CHANGED_EVENT, TeamEventEmitter,
 };
+use crate::governance::TeamGovernanceRegistry;
 use crate::mailbox::Mailbox;
 use crate::member_runtime::{
     AttachLease, AttachOutcome, AttachWaiter, BeginRemove, MemberRuntimeFailure, MemberRuntimeSnapshot, ReserveAttach,
@@ -57,7 +58,6 @@ use crate::session::{
     AgentMessageQueueResult, TeamSession, attach_member_runtime, attach_member_runtime_after_kill,
     spawn_attach_agent_process_bg,
 };
-use crate::team_run::TeamRunManager;
 use crate::types::{TaskStatus, Team, TeamAgent, TeamTask, TeammateRole};
 use crate::work_coordinator::{
     McpRefreshDisposition, ObserveMessagesResult, RuntimeConstraint, RuntimeRestartRejection,
@@ -182,6 +182,8 @@ pub struct TeamSessionService {
     /// team's `user_order` rows (design §4.3, path 2). `None` → no-op, so team
     /// deletion behaves exactly as before.
     user_order: Arc<RwLock<Option<Arc<dyn IUserOrderStore>>>>,
+    /// Shared governance registry (write scope, FinOps guardrails, resource locks, onboarding barrier).
+    governance: Arc<TeamGovernanceRegistry>,
     /// Back-pointer used by [`TeamSession::spawn_agent`] to reach DB-facing
     /// orchestration without threading the service through every session method.
     /// Stored as `Weak` so the session map does not create a strong cycle with
@@ -285,6 +287,47 @@ impl TeamSessionService {
         backend_binary_path: Arc<PathBuf>,
         prompt_dump: TeamPromptDumpConfig,
     ) -> Arc<Self> {
+        Self::new_with_governance(
+            repo,
+            agent_metadata_repo,
+            assistant_catalog,
+            assistant_definition_repo,
+            assistant_overlay_repo,
+            provider_repo,
+            conversation_port,
+            projection_store,
+            broadcaster,
+            task_manager,
+            turn_port,
+            cancellation_port,
+            slash_command_port,
+            capability_port,
+            backend_binary_path,
+            prompt_dump,
+            Arc::new(TeamGovernanceRegistry::new()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_governance(
+        repo: Arc<dyn ITeamRepository>,
+        agent_metadata_repo: Arc<dyn IAgentMetadataRepository>,
+        assistant_catalog: Arc<dyn TeamAssistantCatalogPort>,
+        assistant_definition_repo: Arc<dyn IAssistantDefinitionRepository>,
+        assistant_overlay_repo: Arc<dyn IAssistantOverlayRepository>,
+        provider_repo: Arc<dyn IProviderRepository>,
+        conversation_port: Arc<dyn TeamConversationProvisioningPort>,
+        projection_store: Arc<dyn TeamProjectionMessageStore>,
+        broadcaster: Arc<dyn EventBroadcaster>,
+        task_manager: Arc<dyn IWorkerTaskManager>,
+        turn_port: Arc<dyn AgentTurnExecutionPort>,
+        cancellation_port: Arc<dyn AgentTurnCancellationPort>,
+        slash_command_port: Arc<dyn NativeSlashCommandPort>,
+        capability_port: Arc<dyn TeamToolCapabilityPort>,
+        backend_binary_path: Arc<PathBuf>,
+        prompt_dump: TeamPromptDumpConfig,
+        governance: Arc<TeamGovernanceRegistry>,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
             repo,
             agent_metadata_repo,
@@ -307,8 +350,17 @@ impl TeamSessionService {
             ensure_session_locks: Arc::new(DashMap::new()),
             project_service: Arc::new(RwLock::new(None)),
             user_order: Arc::new(RwLock::new(None)),
+            governance,
             self_ref: weak.clone(),
         })
+    }
+
+    pub fn governance(&self) -> &Arc<TeamGovernanceRegistry> {
+        &self.governance
+    }
+
+    pub(crate) fn repo(&self) -> &Arc<dyn ITeamRepository> {
+        &self.repo
     }
 
     pub(crate) fn provisioner(&self) -> TeamAgentProvisioner {
@@ -814,6 +866,9 @@ impl TeamSessionService {
         // Project-bind side branch (best-effort; never affects team creation).
         let (project_id, folder_id) = self.resolve_binding_best_effort(user_id, &team_workspace).await;
 
+        let guardrails = req.guardrails;
+        let guardrails_json = guardrails.as_ref().map(serde_json::to_string).transpose()?;
+
         let row = TeamRow {
             id: team_id.clone(),
             user_id: user_id.to_owned(),
@@ -828,6 +883,7 @@ impl TeamSessionService {
             updated_at: now,
             project_id,
             folder_id,
+            guardrails_json,
         };
         self.repo.create_team(&row).await?;
 
@@ -837,9 +893,19 @@ impl TeamSessionService {
             workspace: team_workspace,
             agents,
             lead_agent_id,
+            guardrails,
             created_at: now,
             updated_at: now,
         };
+
+        self.governance.sync_team(
+            &team.id,
+            user_id,
+            &team.workspace,
+            team.guardrails.clone(),
+            &team.agents,
+            Some(self.broadcaster.clone()),
+        );
 
         info!(
             team_id = %team.id,
@@ -911,7 +977,12 @@ impl TeamSessionService {
 
         self.repo.delete_mailbox_by_team(user_id, team_id).await?;
         self.repo.delete_tasks_by_team(user_id, team_id).await?;
+        self.repo.delete_batches_by_team(user_id, team_id).await?;
+        self.repo
+            .delete_requirement_confirmations_by_team(user_id, team_id)
+            .await?;
         self.repo.delete_team(user_id, team_id).await?;
+        self.governance.remove_team(team_id);
 
         // Cascade the team's sidebar ordering row (design §4.3, path 2). Members'
         // conversation rows are dropped by the conversation delete hook via the
@@ -1034,6 +1105,14 @@ impl TeamSessionService {
             );
         }
 
+        self.governance.sync_team(
+            team_id,
+            user_id,
+            &team.workspace,
+            team.guardrails.clone(),
+            &team.agents,
+            Some(self.broadcaster.clone()),
+        );
         self.build_agent_response(user_id, team_id, &agent).await
     }
 
@@ -1194,6 +1273,21 @@ impl TeamSessionService {
             );
         }
 
+        self.governance.release_grants_for_slot(team_id, slot_id);
+        self.governance.release_resource_locks_for_slot(team_id, slot_id);
+        self.release_worker_place(team_id, slot_id);
+        if let Ok(updated_team) = self.load_owned_team(user_id, team_id).await {
+            self.governance.sync_team(
+                team_id,
+                user_id,
+                &updated_team.workspace,
+                updated_team.guardrails.clone(),
+                &updated_team.agents,
+                Some(self.broadcaster.clone()),
+            );
+        }
+        self.notify_slot_capacity_released(team_id);
+
         Ok(())
     }
 
@@ -1329,6 +1423,14 @@ impl TeamSessionService {
 
         let row = self.load_owned_team_row(user_id, team_id).await?;
         let team = Team::from_row(&row)?;
+        self.governance.sync_team(
+            team_id,
+            user_id,
+            &team.workspace,
+            team.guardrails.clone(),
+            &team.agents,
+            Some(self.broadcaster.clone()),
+        );
         self.build_team_response(user_id, &team).await
     }
 
@@ -2297,14 +2399,38 @@ impl TeamSessionService {
 
     fn spawn_slow_monitor(session: Arc<TeamSession>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut ticks: u64 = 0;
             loop {
                 interval.tick().await;
+                ticks = ticks.wrapping_add(1);
                 let snapshot = session.work_coordinator().snapshot();
-                session.team_run_manager().publish_snapshot_update(&snapshot);
+                if ticks.is_multiple_of(12) {
+                    session.team_run_manager().publish_snapshot_update(&snapshot);
+                }
+                Self::run_watchdog_tick(&session).await;
             }
         })
+    }
+
+    /// Ping-pong warnings only. Nothing here looks at how long a turn has run:
+    /// members often run on slow local models, so a long or quiet turn is normal.
+    async fn run_watchdog_tick(session: &Arc<TeamSession>) {
+        let team_id = session.team_id();
+        if !session.governance().ping_pong_watchdog_enabled(team_id) {
+            return;
+        }
+        let emitter = session.team_event_emitter();
+        if let Ok(messages) = session.repo().list_messages_by_team(team_id, 60).await
+            && let Ok(tasks) = session.repo().list_tasks(session.user_id(), team_id).await
+        {
+            for (dedup_key, alert) in crate::watchdog::detect_ping_pong_loops(team_id, &messages, &tasks, now_ms()) {
+                if session.watchdog().claim_once(&dedup_key) {
+                    emitter.broadcast_watchdog_alert(alert);
+                }
+            }
+        }
     }
 
     fn broadcast_team_created(&self, user_id: &str, team_id: &str, team_name: &str) {
@@ -2531,12 +2657,174 @@ impl TeamSessionService {
                     | aionui_api_types::TeamRunStatus::Cancelling
             )
         });
-        let slot_work = snapshot.slots.iter().map(TeamRunManager::slot_payload).collect();
+        let slot_work = snapshot
+            .slots
+            .iter()
+            .map(|slot| session.team_run_manager().enriched_slot_payload(slot))
+            .collect();
         Ok(TeamRunStateResponse {
             session_generation: Some(snapshot.session_generation),
             active_run,
             slot_work,
         })
+    }
+
+    /// Updates persisted and live FinOps / write-scope guardrails for `team_id`.
+    pub async fn update_guardrails(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        guardrails: TeamGuardrails,
+    ) -> Result<TeamGuardrails, TeamError> {
+        let team = self.load_owned_team(user_id, team_id).await?;
+        let guardrails_json = serde_json::to_string(&guardrails)?;
+        self.repo
+            .update_team(
+                user_id,
+                team_id,
+                &UpdateTeamParams {
+                    guardrails_json: Some(guardrails_json),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        self.governance.sync_team(
+            team_id,
+            user_id,
+            &team.workspace,
+            Some(guardrails.clone()),
+            &team.agents,
+            Some(self.broadcaster.clone()),
+        );
+        self.governance.update_guardrails(team_id, guardrails.clone());
+        info!(team_id, "Updated team guardrails");
+        Ok(guardrails)
+    }
+
+    /// Grants temporary exclusive write permission on specific paths to `slot_id`.
+    pub async fn grant_shared_write(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        slot_id: &str,
+        req: GrantSharedWriteRequest,
+    ) -> Result<(), TeamError> {
+        if req.paths.is_empty() {
+            return Err(TeamError::InvalidRequest("paths must not be empty".into()));
+        }
+        let team = self.load_owned_team(user_id, team_id).await?;
+        if !team.agents.iter().any(|agent| agent.slot_id == slot_id) {
+            return Err(TeamError::AgentNotFound(slot_id.to_owned()));
+        }
+        self.governance.sync_team(
+            team_id,
+            user_id,
+            &team.workspace,
+            team.guardrails.clone(),
+            &team.agents,
+            Some(self.broadcaster.clone()),
+        );
+        self.governance
+            .grant_shared_write(team_id, slot_id, &req.paths, req.task_id)
+            .map_err(TeamError::InvalidRequest)?;
+        Ok(())
+    }
+
+    /// Lists engine-managed Convoy batches and requirements for `team_id`.
+    pub async fn list_batches(&self, user_id: &str, team_id: &str) -> Result<Vec<TeamBatchState>, TeamError> {
+        self.load_owned_team(user_id, team_id).await?;
+        crate::orchestration::load_team_batches(self.repo.as_ref(), user_id, team_id).await
+    }
+
+    /// The user's review of a finished requirement (see [`crate::requirement_gate::review_requirement`]).
+    pub async fn review_requirement(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        key: &str,
+        req: aionui_api_types::TeamRequirementReviewRequest,
+    ) -> Result<(), TeamError> {
+        self.load_owned_team(user_id, team_id).await?;
+        self.ensure_session_inner(team_id, Some(user_id)).await?;
+        let session = self.published_session(team_id)?;
+        crate::requirement_gate::review_requirement(self, &session, team_id, key, req.decision, req.note.as_deref())
+            .await
+    }
+
+    /// Releases an active engine-level onboarding barrier early so the lead can start immediately.
+    pub async fn release_onboarding_barrier(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        req: ReleaseOnboardingBarrierRequest,
+    ) -> Result<(), TeamError> {
+        let team = self.load_owned_team(user_id, team_id).await?;
+        let released = self.governance.release_onboarding_barrier(team_id);
+        let wake_slot = released.map(|b| b.lead_slot_id).or_else(|| team.lead_agent_id.clone());
+        if let Some(entry) = self.sessions.get(team_id)
+            && let Some(lead_slot) = wake_slot
+        {
+            entry.session.event_loops().notify(&lead_slot);
+        }
+        info!(
+            team_id,
+            reason = req.reason.as_deref().unwrap_or(""),
+            "Onboarding barrier released"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn sync_batches_best_effort(&self, team_id: &str) {
+        let Some((user_id, agents, emitter)) = self.sessions.get(team_id).map(|entry| {
+            let s = &entry.session;
+            (s.user_id().to_owned(), s.scheduler().clone(), s.team_event_emitter())
+        }) else {
+            return;
+        };
+        let agent_list = agents.list_agents().await;
+        if let Err(error) = crate::orchestration::sync_team_batches(
+            self.repo.as_ref(),
+            &user_id,
+            team_id,
+            &agent_list,
+            Some(self.governance.as_ref()),
+            Some(emitter.as_ref()),
+        )
+        .await
+        {
+            warn!(team_id, error = %error, "failed to sync Convoy batch state");
+        }
+    }
+
+    pub(crate) fn notify_slot_capacity_released(&self, team_id: &str) {
+        if let Some(entry) = self.sessions.get(team_id) {
+            entry.session.notify_slot_capacity_released();
+        }
+    }
+
+    fn release_worker_place(&self, team_id: &str, slot_id: &str) {
+        if let Some(entry) = self.sessions.get(team_id) {
+            entry.session.release_worker_place(slot_id);
+        }
+    }
+
+    pub(crate) async fn wake_recipient_for_existing_mailbox_message(
+        &self,
+        team_id: &str,
+        from_slot_id: &str,
+        to_slot_id: &str,
+        message_id: &str,
+    ) -> Result<(), TeamError> {
+        let session = {
+            let entry = self
+                .sessions
+                .get(team_id)
+                .ok_or_else(|| TeamError::SessionNotFound(team_id.into()))?;
+            Arc::clone(&entry.session)
+        };
+        session
+            .wake_recipient_for_existing_mailbox_message(from_slot_id, to_slot_id, message_id)
+            .await
     }
 
     pub fn get_session_scheduler(&self, team_id: &str) -> Option<Arc<crate::scheduler::TeammateManager>> {
@@ -2852,10 +3140,21 @@ impl TeamSessionService {
         team_id: &str,
         caller_slot_id: &str,
         questions: Vec<aionui_api_types::TeamQuestionPrompt>,
+        confirm_requirements: Vec<String>,
     ) -> Result<String, TeamError> {
-        self.published_session(team_id)?
-            .ask_user(caller_slot_id, questions)
-            .await
+        let session = self.published_session(team_id)?;
+        if confirm_requirements.is_empty() {
+            return session.ask_user(caller_slot_id, questions).await;
+        }
+        crate::requirement_gate::ask_user_confirming(
+            self,
+            &session,
+            team_id,
+            caller_slot_id,
+            questions,
+            confirm_requirements,
+        )
+        .await
     }
 
     /// Questions team members are waiting on. Empty when the team has no live
@@ -3854,6 +4153,7 @@ mod tests {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    write_policy: None,
                 },
                 aionui_api_types::TeamAgentInput {
                     name: "Worker".into(),
@@ -3862,9 +4162,11 @@ mod tests {
                     model: "claude".into(),
                     assistant_id: None,
                     conversation_id: None,
+                    write_policy: None,
                 },
             ],
             workspace: None,
+            guardrails: None,
         }
     }
 
@@ -3877,6 +4179,7 @@ mod tests {
             model: "claude-sonnet".into(),
             assistant_id: None,
             conversation_id: None,
+            write_policy: None,
         });
         request
     }
@@ -5019,6 +5322,7 @@ mod tests {
                     backend: Some("acp".to_owned()),
                     model: "claude".to_owned(),
                     assistant_id: None,
+                    write_policy: None,
                 },
             )
             .await
@@ -5088,6 +5392,7 @@ mod tests {
                     backend: Some("acp".to_owned()),
                     model: "claude".to_owned(),
                     assistant_id: None,
+                    write_policy: None,
                 },
             )
             .await
@@ -5163,6 +5468,7 @@ mod tests {
                 backend: Some("acp".to_owned()),
                 model: "claude".to_owned(),
                 assistant_id: None,
+                write_policy: None,
             },
         )
         .await
@@ -5206,6 +5512,7 @@ mod tests {
                     backend: Some("acp".to_owned()),
                     model: "claude".to_owned(),
                     assistant_id: None,
+                    write_policy: None,
                 },
             )
             .await
@@ -5243,6 +5550,7 @@ mod tests {
                     backend: Some("acp".to_owned()),
                     model: "claude".to_owned(),
                     assistant_id: None,
+                    write_policy: None,
                 },
             )
             .await
@@ -5339,6 +5647,7 @@ mod tests {
                     backend: Some("acp".to_owned()),
                     model: "claude".to_owned(),
                     assistant_id: None,
+                    write_policy: None,
                 },
             )
             .await
@@ -5408,6 +5717,7 @@ mod tests {
                     backend: Some("acp".to_owned()),
                     model: "claude".to_owned(),
                     assistant_id: None,
+                    write_policy: None,
                 },
             )
             .await
@@ -5450,6 +5760,7 @@ mod tests {
                     backend: Some("acp".to_owned()),
                     model: "claude".to_owned(),
                     assistant_id: None,
+                    write_policy: None,
                 },
             )
             .await

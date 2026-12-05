@@ -2,10 +2,11 @@ use std::sync::Arc;
 
 use aionui_api_types::{
     TeamAgentRemovedPayload, TeamAgentRenamedPayload, TeamAgentRuntimeStatus, TeamAgentRuntimeStatusPayload,
-    TeamAgentSpawnedPayload, TeamAgentStatusPayload, TeamChildTurnPayload, TeamMailboxChange,
-    TeamMailboxChangedPayload, TeamMailboxMessageResponse, TeamQuestionChange, TeamQuestionChangedPayload,
-    TeamRunPayload, TeamSlotWorkChangedPayload, TeamTaskChange, TeamTaskChangedPayload, TeamTaskResponse,
-    TeamUserQuestionResponse, WebSocketMessage,
+    TeamAgentSpawnedPayload, TeamAgentStatusPayload, TeamBatchState, TeamChildTurnPayload,
+    TeamGuardrailTriggeredPayload, TeamMailboxChange, TeamMailboxChangedPayload, TeamMailboxMessageResponse,
+    TeamPolicyViolationPayload, TeamQuestionChange, TeamQuestionChangedPayload, TeamRunPayload,
+    TeamSlotWorkChangedPayload, TeamTaskChange, TeamTaskChangedPayload, TeamTaskResponse, TeamUserQuestionResponse,
+    TeamWatchdogAlertPayload, WebSocketMessage,
 };
 use aionui_realtime::EventBroadcaster;
 use serde::Serialize;
@@ -39,6 +40,10 @@ pub const TEAM_CHILD_TURN_COMPLETED_EVENT: &str = "team.childTurnCompleted";
 pub const TEAM_CHILD_TURN_CANCELLED_EVENT: &str = "team.childTurnCancelled";
 pub const TEAM_SLOT_WORK_CHANGED_EVENT: &str = "team.slotWorkChanged";
 pub const TEAM_QUESTION_CHANGED_EVENT: &str = "team.questionChanged";
+pub const TEAM_POLICY_VIOLATION_EVENT: &str = "team.policyViolation";
+pub const TEAM_GUARDRAIL_TRIGGERED_EVENT: &str = "team.guardrailTriggered";
+pub const TEAM_BATCH_CHANGED_EVENT: &str = "team.batchChanged";
+pub const TEAM_WATCHDOG_ALERT_EVENT: &str = "team.watchdogAlert";
 
 pub struct TeamEventEmitter {
     team_id: String,
@@ -242,6 +247,59 @@ impl TeamEventEmitter {
         let event = WebSocketMessage::new(TEAM_QUESTION_CHANGED_EVENT, self.scoped_payload(payload));
         self.broadcaster.broadcast(event);
     }
+
+    pub fn broadcast_policy_violation(&self, payload: TeamPolicyViolationPayload) {
+        info!(
+            event_name = TEAM_POLICY_VIOLATION_EVENT,
+            team_id = %payload.team_id,
+            slot_id = %payload.slot_id,
+            reason = ?payload.reason,
+            "team policy violation broadcast"
+        );
+        let event = WebSocketMessage::new(TEAM_POLICY_VIOLATION_EVENT, self.scoped_payload(payload));
+        self.broadcaster.broadcast(event);
+    }
+
+    pub fn broadcast_guardrail_triggered(&self, payload: TeamGuardrailTriggeredPayload) {
+        info!(
+            event_name = TEAM_GUARDRAIL_TRIGGERED_EVENT,
+            team_id = %payload.team_id,
+            slot_id = payload.slot_id.as_deref().unwrap_or(""),
+            metric = ?payload.metric,
+            level = ?payload.level,
+            paused = payload.paused,
+            "team guardrail event broadcast"
+        );
+        let event = WebSocketMessage::new(TEAM_GUARDRAIL_TRIGGERED_EVENT, self.scoped_payload(payload));
+        self.broadcaster.broadcast(event);
+    }
+
+    pub fn broadcast_batch_changed(&self, batch: TeamBatchState) {
+        debug!(
+            event_name = TEAM_BATCH_CHANGED_EVENT,
+            team_id = %batch.team_id,
+            batch_id = %batch.id,
+            status = ?batch.status,
+            requirement_count = batch.requirements.len(),
+            "team batch state broadcast"
+        );
+        let event = WebSocketMessage::new(TEAM_BATCH_CHANGED_EVENT, self.scoped_payload(batch));
+        self.broadcaster.broadcast(event);
+    }
+
+    pub fn broadcast_watchdog_alert(&self, payload: TeamWatchdogAlertPayload) {
+        info!(
+            event_name = TEAM_WATCHDOG_ALERT_EVENT,
+            team_id = %payload.team_id,
+            slot_id = %payload.slot_id,
+            kind = ?payload.kind,
+            count = payload.count,
+            paused = payload.paused,
+            "team watchdog alert broadcast"
+        );
+        let event = WebSocketMessage::new(TEAM_WATCHDOG_ALERT_EVENT, self.scoped_payload(payload));
+        self.broadcaster.broadcast(event);
+    }
 }
 
 #[cfg(test)]
@@ -311,6 +369,7 @@ mod tests {
             status: Some(TeammateStatus::Idle),
             conversation_type: None,
             cli_path: None,
+            write_policy: None,
         };
         emitter.broadcast_agent_spawned(&agent);
 
@@ -339,6 +398,7 @@ mod tests {
             status: Some(TeammateStatus::Idle),
             conversation_type: None,
             cli_path: None,
+            write_policy: None,
         };
 
         emitter.broadcast_agent_runtime_status(&agent, TeamAgentRuntimeStatus::Ready, None);
@@ -485,6 +545,9 @@ mod tests {
                 blocked_reason: None,
                 team_run_id: None,
                 active_message_ids: Vec::new(),
+                turn_step_count: None,
+                session_input_tokens: None,
+                session_output_tokens: None,
             },
         });
 
@@ -522,6 +585,9 @@ mod tests {
                 blocked_reason: None,
                 team_run_id: Some("run-1".into()),
                 active_message_ids: Vec::new(),
+                turn_step_count: None,
+                session_input_tokens: None,
+                session_output_tokens: None,
             },
         });
 
@@ -545,6 +611,12 @@ mod tests {
                 blocks: vec![],
                 created_at: 1,
                 updated_at: 1,
+                requirement_key: None,
+                kind: None,
+                batch_id: None,
+                delivery_stage: None,
+                handoff: None,
+                resource_locks: None,
             },
             TeamTaskChange::Created,
         );

@@ -3,6 +3,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::TeamMcpStdioConfig;
 use crate::chat_file::ChatFileRef;
+use crate::team_governance::{TeamGuardrails, TeamMemberWritePolicy, TeamRequirementStage, TeamStructuredHandoff};
 use crate::{ConversationMcpStatus, SessionMcpServer};
 
 // ---------------------------------------------------------------------------
@@ -57,6 +58,8 @@ pub struct TeamAgentInput {
     ///
     /// New Team creation requests must omit this field or set it to null/empty.
     pub conversation_id: Option<String>,
+    /// Optional per-member write scope policy enforced by `TeamWriteGuard`.
+    pub write_policy: Option<TeamMemberWritePolicy>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,6 +72,8 @@ struct TeamAgentInputCompat {
     pub model: String,
     #[serde(default)]
     pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub write_policy: Option<TeamMemberWritePolicy>,
 }
 
 fn normalize_assistant_id(assistant_id: Option<String>) -> Option<String> {
@@ -93,6 +98,7 @@ impl<'de> Deserialize<'de> for TeamAgentInput {
             model: raw.model,
             assistant_id: Some(assistant_id),
             conversation_id: raw.conversation_id,
+            write_policy: raw.write_policy,
         })
     }
 }
@@ -108,6 +114,8 @@ pub struct CreateTeamRequest {
     pub agents: Vec<TeamAgentInput>,
     #[serde(default)]
     pub workspace: Option<String>,
+    #[serde(default)]
+    pub guardrails: Option<TeamGuardrails>,
 }
 
 /// Key of [`TeamMemberExtras`] in a team member conversation's `extra`. Members
@@ -206,6 +214,7 @@ pub struct AddAgentRequest {
     pub backend: Option<String>,
     pub model: String,
     pub assistant_id: Option<String>,
+    pub write_policy: Option<TeamMemberWritePolicy>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -221,6 +230,8 @@ struct AddAgentRequestCompat {
     model: Option<String>,
     #[serde(default)]
     assistant_id: Option<String>,
+    #[serde(default)]
+    write_policy: Option<TeamMemberWritePolicy>,
 }
 
 impl<'de> Deserialize<'de> for AddAgentRequest {
@@ -236,6 +247,7 @@ impl<'de> Deserialize<'de> for AddAgentRequest {
                 backend: None,
                 model: assistant.model,
                 assistant_id: assistant.assistant_id,
+                write_policy: assistant.write_policy,
             });
         }
 
@@ -251,6 +263,7 @@ impl<'de> Deserialize<'de> for AddAgentRequest {
             backend: None,
             model,
             assistant_id: Some(assistant_id),
+            write_policy: raw.write_policy,
         })
     }
 }
@@ -474,6 +487,9 @@ pub struct TeamUserQuestionResponse {
     pub slot_id: String,
     pub conversation_id: String,
     pub questions: Vec<TeamQuestionPrompt>,
+    /// Requirements (`R1`, …) the last question confirms when the user picks its only option.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirm_requirements: Vec<String>,
     pub created_at: TimestampMs,
 }
 
@@ -612,6 +628,15 @@ pub struct TeamSlotWorkPayload {
     /// one of these stops the turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_message_ids: Vec<String>,
+    /// Number of tool steps executed in the active turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_step_count: Option<u32>,
+    /// Cumulative input tokens recorded for this slot during the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_input_tokens: Option<u64>,
+    /// Cumulative output tokens recorded for this slot during the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_output_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -767,6 +792,8 @@ pub struct TeamAgentResponse {
     #[serde(default)]
     pub pending_confirmations: usize,
     pub context_reset: TeamContextResetCapability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_policy: Option<TeamMemberWritePolicy>,
 }
 
 /// Full team response returned by create, get, and list endpoints.
@@ -782,6 +809,8 @@ pub struct TeamResponse {
     pub assistants: Vec<TeamAgentResponse>,
     #[serde(skip_serializing_if = "Option::is_none", alias = "lead_agent_id")]
     pub leader_assistant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardrails: Option<TeamGuardrails>,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
 }
@@ -949,6 +978,19 @@ pub struct TeamTaskResponse {
     pub owner: Option<String>,
     pub blocked_by: Vec<String>,
     pub blocks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement_key: Option<String>,
+    /// `evaluate` for a read-only evaluation before a change; `None` for ordinary tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_stage: Option<TeamRequirementStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<TeamStructuredHandoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_locks: Option<Vec<String>>,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
 }
@@ -1418,6 +1460,7 @@ mod tests {
                 supported: true,
                 availability: TeamContextResetAvailability::Ready,
             },
+            write_policy: None,
         };
         let json = serde_json::to_value(&agent).unwrap();
         assert_eq!(json["slot_id"], "slot-1");
@@ -1454,6 +1497,7 @@ mod tests {
                 supported: true,
                 availability: TeamContextResetAvailability::Dormant,
             },
+            write_policy: None,
         };
         let json = serde_json::to_value(&agent).unwrap();
         assert!(json.get("icon").is_none());
@@ -1484,8 +1528,10 @@ mod tests {
                     supported: false,
                     availability: TeamContextResetAvailability::LeaderNotTargetable,
                 },
+                write_policy: None,
             }],
             leader_assistant_id: Some("slot-1".into()),
+            guardrails: None,
             created_at: 1700000000000,
             updated_at: 1700001000000,
         };
@@ -1508,6 +1554,7 @@ mod tests {
             workspace: String::new(),
             assistants: vec![],
             leader_assistant_id: None,
+            guardrails: None,
             created_at: 1700000000000,
             updated_at: 1700000000000,
         };
@@ -1552,6 +1599,7 @@ mod tests {
                     supported: true,
                     availability: TeamContextResetAvailability::Ready,
                 },
+                write_policy: None,
             },
         };
         let json = serde_json::to_value(&payload).unwrap();
@@ -1607,6 +1655,7 @@ mod tests {
                 supported: false,
                 availability: TeamContextResetAvailability::LeaderNotTargetable,
             },
+            write_policy: None,
         };
         let json = serde_json::to_string(&agent).unwrap();
         let parsed: TeamAgentResponse = serde_json::from_str(&json).unwrap();
@@ -1637,6 +1686,7 @@ mod tests {
                         supported: false,
                         availability: TeamContextResetAvailability::LeaderNotTargetable,
                     },
+                    write_policy: None,
                 },
                 TeamAgentResponse {
                     slot_id: "s2".into(),
@@ -1655,9 +1705,11 @@ mod tests {
                         supported: true,
                         availability: TeamContextResetAvailability::Ready,
                     },
+                    write_policy: None,
                 },
             ],
             leader_assistant_id: Some("s1".into()),
+            guardrails: None,
             created_at: 1000,
             updated_at: 2000,
         };
@@ -1699,6 +1751,7 @@ mod tests {
                     supported: true,
                     availability: TeamContextResetAvailability::Dormant,
                 },
+                write_policy: None,
             },
         };
         let json = serde_json::to_string(&payload).unwrap();
@@ -1908,6 +1961,9 @@ mod tests {
             blocked_reason: None,
             team_run_id: Some("run-1".into()),
             active_message_ids: Vec::new(),
+            turn_step_count: None,
+            session_input_tokens: None,
+            session_output_tokens: None,
         }
     }
 
@@ -2136,6 +2192,12 @@ mod tests {
             owner: Some("a1".into()),
             blocked_by: vec!["tk0".into()],
             blocks: vec!["tk2".into()],
+            requirement_key: None,
+            kind: None,
+            batch_id: None,
+            delivery_stage: None,
+            handoff: None,
+            resource_locks: None,
             created_at: 1,
             updated_at: 2,
         };
@@ -2180,6 +2242,12 @@ mod tests {
                 owner: None,
                 blocked_by: vec![],
                 blocks: vec![],
+                requirement_key: None,
+                kind: None,
+                batch_id: None,
+                delivery_stage: None,
+                handoff: None,
+                resource_locks: None,
                 created_at: 1,
                 updated_at: 1,
             },

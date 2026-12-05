@@ -87,6 +87,36 @@ pub struct TaskCreateInput {
     pub description: Option<String>,
     pub owner: Option<String>,
     pub blocked_by: Option<Vec<String>>,
+    #[serde(default)]
+    pub requirement_key: Option<String>,
+    /// `evaluate` for a read-only evaluation task.
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub batch_id: Option<String>,
+    #[serde(default)]
+    pub resource_locks: Option<Vec<String>>,
+}
+
+/// Arguments for the atomic `team_submit_handoff` MCP tool call.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitHandoffInput {
+    pub task_id: String,
+    pub status: aionui_api_types::TeamHandoffStatus,
+    pub summary: String,
+    #[serde(default)]
+    pub files_changed: Vec<String>,
+    #[serde(default)]
+    pub interfaces: Vec<String>,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    #[serde(default)]
+    pub card_updated: Option<bool>,
+    #[serde(default)]
+    pub open_questions: Vec<String>,
+    #[serde(default)]
+    pub concerns: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,6 +164,9 @@ pub struct ClearAgentContextInput {
 #[serde(deny_unknown_fields)]
 pub struct AskUserInput {
     pub questions: Vec<aionui_api_types::TeamQuestionPrompt>,
+    /// Requirement numbers the last question confirms.
+    #[serde(default)]
+    pub confirm_requirements: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -168,7 +201,7 @@ mod tests {
 
     #[test]
     fn all_descriptors_count() {
-        assert_eq!(all_tool_descriptors().len(), 14);
+        assert_eq!(all_tool_descriptors().len(), 15);
     }
 
     #[test]
@@ -177,7 +210,7 @@ mod tests {
         let mut names: Vec<&str> = descs.iter().map(|d| d.name.as_str()).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 14);
+        assert_eq!(names.len(), 15);
     }
 
     #[test]

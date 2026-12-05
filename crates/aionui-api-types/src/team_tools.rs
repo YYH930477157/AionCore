@@ -43,7 +43,8 @@ Usage notes:
 - Set multiple=true when several options may be picked together.
 - Ask everything you need in one call instead of several calls in a row.
 - Do not ask what the conversation, the task board or the code already answers, and do not use it to report results.
-- Your turn waits until the user answers. The result lists each question with the chosen answers; if the user dismisses the dialog, end your turn and wait for their next message.";
+- Your turn waits until the user answers. The result lists each question with the chosen answers; if the user dismisses the dialog, end your turn and wait for their next message.
+- To have the user confirm requirements, set confirm_requirements to their numbers (for example [\"R1\", \"R2\"]) and make the last question ask whether your understanding is right, with exactly one option meaning confirmed. The engine records the result: picking that option confirms; text alone asks for changes, and a second call for the same requirements confirms whatever the answer. There is no third round. In teams that require it, members get no task for a requirement until it is confirmed.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,6 +83,7 @@ pub enum TeamToolName {
     TeamTaskCreate,
     TeamTaskUpdate,
     TeamTaskList,
+    TeamSubmitHandoff,
     TeamListAssistants,
     TeamDescribeAssistant,
     TeamSpawnAgent,
@@ -101,6 +103,7 @@ impl TeamToolName {
             Self::TeamTaskCreate => "team_task_create",
             Self::TeamTaskUpdate => "team_task_update",
             Self::TeamTaskList => "team_task_list",
+            Self::TeamSubmitHandoff => "team_submit_handoff",
             Self::TeamListAssistants => "team_list_assistants",
             Self::TeamDescribeAssistant => "team_describe_assistant",
             Self::TeamSpawnAgent => "team_spawn_agent",
@@ -120,6 +123,7 @@ impl TeamToolName {
             "team_task_create" => Self::TeamTaskCreate,
             "team_task_update" => Self::TeamTaskUpdate,
             "team_task_list" => Self::TeamTaskList,
+            "team_submit_handoff" => Self::TeamSubmitHandoff,
             "team_list_assistants" => Self::TeamListAssistants,
             "team_describe_assistant" => Self::TeamDescribeAssistant,
             "team_spawn_agent" => Self::TeamSpawnAgent,
@@ -170,6 +174,11 @@ pub enum TeamToolErrorCode {
     RuntimeContextMissing,
     RuntimeAuthFailed,
 }
+
+/// `details.classification` of a team tool error whose text was written for the calling agent: a
+/// refusal that says what to do instead and names nothing the agent cannot already see. Transports
+/// that hide error text from the model pass these on.
+pub const TEAM_TOOL_GUIDANCE_CLASSIFICATION: &str = "guidance";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TeamToolErrorPayload {
@@ -411,13 +420,41 @@ fn tool_specs() -> Vec<TeamToolSpec> {
                     "subject": { "type": "string", "description": "Task subject" },
                     "description": { "type": "string", "description": "Task description" },
                     "owner": { "type": "string", "description": "Owning agent slotId" },
-                    "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Task IDs this task depends on" }
+                    "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Task IDs this task depends on" },
+                    "requirement_key": { "type": "string", "description": "Optional Convoy requirement key (e.g. R1, R2)" },
+                    "kind": { "type": "string", "enum": ["evaluate"], "description": "evaluate: a read-only evaluation of a change before it is planned; it changes no file and does not count as rework, and the engine refuses its owner's changes to project files while all its open tasks are evaluations. Never put the change itself in an evaluation task. Leave it out for other tasks" },
+                    "batch_id": { "type": "string", "description": "Optional Convoy batch ID" },
+                    "resource_locks": { "type": "array", "items": { "type": "string" }, "description": "Optional exclusive resource locks required (e.g. hardware:serial)" }
                 },
                 "required": ["subject"]
             }),
             cli_command: &["task", "create"],
             when: "Create task",
-            input_summary: "subject, optional owner/deps",
+            input_summary: "subject, optional owner/deps/requirement_key/kind/resource_locks",
+        },
+        TeamToolSpec {
+            name: TeamToolName::TeamSubmitHandoff,
+            permission: TeamToolPermission::AnyTeamAgent,
+            description: "Atomically submit a structured handoff report and advance or complete the task in a single transaction, unblocking downstream tasks and notifying the lead.",
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "task_id": { "type": "string", "description": "Task ID being handed off" },
+                    "status": { "type": "string", "enum": ["passed", "blocked", "changes_requested"], "description": "Handoff verdict. A check of a requirement: passed when the change does what the user confirmed (list in concerns what the user should still know), changes_requested when it does not" },
+                    "summary": { "type": "string", "description": "Concise structured summary of changes or verification findings" },
+                    "files_changed": { "type": "array", "items": { "type": "string" }, "description": "Workspace-relative paths modified during this task" },
+                    "interfaces": { "type": "array", "items": { "type": "string" }, "description": "Affected interfaces, structs, or cross-module boundaries" },
+                    "evidence": { "type": "array", "items": { "type": "string" }, "description": "Verification evidence items (e.g. Checked (src/a.c:42))" },
+                    "card_updated": { "type": "boolean", "description": "Whether the owning module knowledge card was updated" },
+                    "open_questions": { "type": "array", "items": { "type": "string" }, "description": "Unresolved questions requiring lead or user decision" },
+                    "concerns": { "type": "array", "items": { "type": "string" }, "description": "With passed: what the user should know before accepting, such as a change without precedent in the code or a risk; the user sees them on the acceptance card" }
+                },
+                "required": ["task_id", "status", "summary"]
+            }),
+            cli_command: &["task", "handoff"],
+            when: "Submit structured task handoff",
+            input_summary: "task_id, status, summary, optional files_changed/evidence",
         },
         TeamToolSpec {
             name: TeamToolName::TeamTaskUpdate,
@@ -617,13 +654,18 @@ fn tool_specs() -> Vec<TeamToolSpec> {
                             },
                             "required": ["question", "options"]
                         }
+                    },
+                    "confirm_requirements": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Requirement numbers (R1, R2, ...) the last question confirms, one per requirement the user listed; that question then has exactly one option meaning confirmed"
                     }
                 },
                 "required": ["questions"]
             }),
             cli_command: &["ask-user"],
             when: "Ask the user to decide",
-            input_summary: "questions[{question, header, options[{label, description}], multiple}]",
+            input_summary: "questions[{question, header, options[{label, description}], multiple}], optional confirm_requirements",
         },
     ]
 }
@@ -636,7 +678,7 @@ mod tests {
     #[test]
     fn descriptor_count_and_names_are_unique() {
         let descriptors = team_tool_descriptors();
-        assert_eq!(descriptors.len(), 14);
+        assert_eq!(descriptors.len(), 15);
         let names = descriptors
             .iter()
             .map(|descriptor| descriptor.name.as_str())
@@ -666,6 +708,7 @@ mod tests {
             ("team_task_create", vec!["task", "create"]),
             ("team_task_update", vec!["task", "update"]),
             ("team_task_list", vec!["task", "list"]),
+            ("team_submit_handoff", vec!["task", "handoff"]),
             ("team_list_assistants", vec!["list-assistants"]),
             ("team_describe_assistant", vec!["describe-assistant"]),
             ("team_spawn_agent", vec!["spawn-agent"]),

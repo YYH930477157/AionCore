@@ -48,6 +48,7 @@ fn make_team_for_user(id: &str, user_id: &str, name: &str) -> TeamRow {
         updated_at: now,
         project_id: None,
         folder_id: None,
+        guardrails_json: None,
     }
 }
 
@@ -1254,4 +1255,186 @@ async fn list_tasks_by_ids_enforces_owner_isolation() {
     // User B asks for the same team/id -> nothing leaks.
     let rows = repo.list_tasks_by_ids("user-b", "t1", &["k1".into()]).await.unwrap();
     assert!(rows.is_empty());
+}
+
+#[tokio::test]
+async fn guardrails_json_persists_and_updates_cleanly() {
+    let (repo, _db) = repo().await;
+    let mut team = make_team("t-gov", "Gov Team");
+    team.guardrails_json = Some(r#"{"enforce_write_scope":true,"max_steps_per_turn":40}"#.into());
+    repo.create_team(&team).await.unwrap();
+
+    let fetched = repo.get_team(DEFAULT_USER_ID, "t-gov").await.unwrap().unwrap();
+    assert_eq!(
+        fetched.guardrails_json.as_deref(),
+        Some(r#"{"enforce_write_scope":true,"max_steps_per_turn":40}"#)
+    );
+
+    repo.update_team(
+        DEFAULT_USER_ID,
+        "t-gov",
+        &UpdateTeamParams {
+            guardrails_json: Some(r#"{"enforce_write_scope":false,"max_steps_per_turn":60}"#.into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let updated = repo.get_team(DEFAULT_USER_ID, "t-gov").await.unwrap().unwrap();
+    assert_eq!(
+        updated.guardrails_json.as_deref(),
+        Some(r#"{"enforce_write_scope":false,"max_steps_per_turn":60}"#)
+    );
+}
+
+#[tokio::test]
+async fn submit_task_handoff_atomically_completes_unblocks_and_writes_mail() {
+    let (repo, _db) = repo().await;
+    repo.create_team(&make_team("t-h", "Handoff Team")).await.unwrap();
+
+    let mut upstream = make_task("tk-up", "t-h", "[R1] Impl alarm");
+    upstream.blocks = r#"["tk-down"]"#.into();
+    let mut downstream = make_task("tk-down", "t-h", "[R1] Verify alarm");
+    downstream.blocked_by = r#"["tk-up"]"#.into();
+    repo.create_task(DEFAULT_USER_ID, &upstream).await.unwrap();
+    repo.create_task(DEFAULT_USER_ID, &downstream).await.unwrap();
+
+    let mail = make_mailbox_msg("msg-h1", "t-h", "a1", "a2", "message");
+    let unblocked = repo
+        .submit_task_handoff(
+            DEFAULT_USER_ID,
+            "t-h",
+            "tk-up",
+            "completed",
+            r#"{"handoff":{"task_id":"tk-up","status":"passed","summary":"done","files_changed":["src/a.c"]}}"#,
+            Some(&mail),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(unblocked, vec!["tk-down".to_string()]);
+    let up_after = repo
+        .find_task_by_id(DEFAULT_USER_ID, "t-h", "tk-up")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(up_after.status, "completed");
+    assert!(up_after.metadata.as_deref().unwrap_or("").contains("src/a.c"));
+
+    let down_after = repo
+        .find_task_by_id(DEFAULT_USER_ID, "t-h", "tk-down")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(down_after.blocked_by, "[]");
+
+    let unread = repo.peek_unread(DEFAULT_USER_ID, "t-h", "a1").await.unwrap();
+    assert_eq!(unread.len(), 1);
+    assert_eq!(unread[0].id, "msg-h1");
+}
+
+#[tokio::test]
+async fn batches_and_requirements_roundtrip_and_enforce_user_isolation() {
+    use aionui_db::models::{TeamBatchRow, TeamRequirementRow};
+
+    let (repo, _db) = repo().await;
+    repo.create_team(&make_team_for_user("t-b", "user-a", "Batch Team"))
+        .await
+        .unwrap();
+
+    let batch = TeamBatchRow {
+        id: "batch-1".into(),
+        team_id: "t-b".into(),
+        status: "active".into(),
+        max_concurrent_workers: 3,
+        created_at: 100,
+        updated_at: 100,
+    };
+    repo.upsert_batch("user-a", &batch).await.unwrap();
+
+    let req = TeamRequirementRow {
+        id: "req-1".into(),
+        batch_id: "batch-1".into(),
+        team_id: "t-b".into(),
+        req_key: "R1".into(),
+        title: "Tamper alarm".into(),
+        stage: "implementing".into(),
+        owner_slots: r#"["slot-alarm"]"#.into(),
+        rework_cycles: 0,
+        task_ids: r#"["tk-1"]"#.into(),
+        handoffs_json: "[]".into(),
+        resource_locks_json: r#"["hardware:serial"]"#.into(),
+        created_at: 100,
+        updated_at: 120,
+    };
+    repo.upsert_requirement("user-a", &req).await.unwrap();
+
+    let batches = repo.list_batches_by_team("user-a", "t-b").await.unwrap();
+    assert_eq!(batches.len(), 1);
+    let reqs = repo
+        .list_requirements_by_batch("user-a", "t-b", "batch-1")
+        .await
+        .unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].req_key, "R1");
+
+    // Cross-user isolation: user-b cannot read or write user-a's batches.
+    assert!(repo.list_batches_by_team("user-b", "t-b").await.unwrap().is_empty());
+    assert!(repo.upsert_batch("user-b", &batch).await.is_err());
+}
+
+#[tokio::test]
+async fn requirement_confirmations_roundtrip_update_and_enforce_user_isolation() {
+    use aionui_db::models::TeamRequirementConfirmationRow;
+
+    let (repo, _db) = repo().await;
+    repo.create_team(&make_team_for_user("t-c", "user-a", "Confirm Team"))
+        .await
+        .unwrap();
+
+    let mut row = TeamRequirementConfirmationRow {
+        team_id: "t-c".into(),
+        req_key: "R1".into(),
+        rounds: 1,
+        confirmed_at: None,
+        rework_base: 0,
+        record_json: "[]".into(),
+        accepted_at: None,
+        accepted_waived: false,
+        reopened_at: None,
+        created_at: 100,
+        updated_at: 100,
+    };
+    repo.upsert_requirement_confirmation("user-a", &row).await.unwrap();
+
+    // The second round confirms: the same key is updated in place, created_at is kept.
+    row.rounds = 2;
+    row.confirmed_at = Some(150);
+    row.created_at = 999;
+    row.updated_at = 150;
+    row.record_json = r#"[{"round":2}]"#.into();
+    row.accepted_at = Some(300);
+    row.accepted_waived = true;
+    row.reopened_at = Some(200);
+    repo.upsert_requirement_confirmation("user-a", &row).await.unwrap();
+
+    let rows = repo.list_requirement_confirmations("user-a", "t-c").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].rounds, 2);
+    assert_eq!(rows[0].confirmed_at, Some(150));
+    assert_eq!(rows[0].created_at, 100);
+    assert_eq!(rows[0].record_json, r#"[{"round":2}]"#);
+    assert_eq!(rows[0].accepted_at, Some(300));
+    assert!(rows[0].accepted_waived);
+    assert_eq!(rows[0].reopened_at, Some(200));
+
+    // Another user can neither read nor write them.
+    assert!(repo.list_requirement_confirmations("user-b", "t-c").await.unwrap().is_empty());
+    assert!(repo.upsert_requirement_confirmation("user-b", &row).await.is_err());
+    repo.delete_requirement_confirmations_by_team("user-b", "t-c").await.unwrap();
+    assert_eq!(repo.list_requirement_confirmations("user-a", "t-c").await.unwrap().len(), 1);
+
+    repo.delete_requirement_confirmations_by_team("user-a", "t-c").await.unwrap();
+    assert!(repo.list_requirement_confirmations("user-a", "t-c").await.unwrap().is_empty());
 }

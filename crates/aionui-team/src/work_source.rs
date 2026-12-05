@@ -16,6 +16,9 @@ pub(crate) enum WorkSource {
     SpawnWelcome,
     TeamMembershipChanged,
     SpawnAttachFailure,
+    /// The engine tells the lead about a requirement: one the user sent back for changes, or a
+    /// confirmed one left without an implementation task.
+    RequirementNotice,
     /// A teammate exhausted its mailbox delivery retries and was paused. Wakes
     /// the lead so a stalled teammate cannot go unnoticed. Deliberately does not
     /// resume a paused slot: it is addressed to the lead, not the stalled slot.
@@ -36,6 +39,7 @@ impl WorkSource {
             Self::McpSendMessage => WorkPriority::Directed,
             Self::SpawnWelcome
             | Self::TeamMembershipChanged
+            | Self::RequirementNotice
             | Self::SpawnAttachFailure
             | Self::DeliveryFailureNotification
             | Self::IdleNotification
@@ -61,6 +65,7 @@ impl WorkSource {
                 | Self::McpSendMessage
                 | Self::McpShutdownRequest
                 | Self::SpawnWelcome
+                | Self::RequirementNotice
                 | Self::SpawnAttachFailure
                 | Self::DeliveryFailureNotification
                 | Self::InterruptedNotification
@@ -81,6 +86,7 @@ impl fmt::Display for WorkSource {
             Self::McpShutdownRequest => "mcp_shutdown_request",
             Self::SpawnWelcome => "spawn_welcome",
             Self::TeamMembershipChanged => "team_membership_changed",
+            Self::RequirementNotice => "requirement_notice",
             Self::SpawnAttachFailure => "spawn_attach_failure",
             Self::DeliveryFailureNotification => "delivery_failure_notification",
             Self::IdleNotification => "idle_notification",

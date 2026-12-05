@@ -23,7 +23,8 @@ use super::protocol::{
 };
 use super::tools::{
     ClearAgentContextInput, InterruptAgentInput, ReadMessagesInput, RenameAgentInput, SendMessageInput,
-    ShutdownAgentInput, SpawnAgentInput, TaskCreateInput, TaskListInput, TaskListStatusInput, TaskUpdateInput,
+    ShutdownAgentInput, SpawnAgentInput, SubmitHandoffInput, TaskCreateInput, TaskListInput, TaskListStatusInput,
+    TaskUpdateInput,
 };
 
 // ---------------------------------------------------------------------------
@@ -494,6 +495,16 @@ pub(crate) struct ToolCallError {
 }
 
 impl ToolCallError {
+    /// An error written for the calling agent, which it needs to see to correct the call (see
+    /// [`aionui_api_types::TEAM_TOOL_GUIDANCE_CLASSIFICATION`]).
+    fn guidance(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            domain_code: None,
+            details: Some(json!({ "classification": aionui_api_types::TEAM_TOOL_GUIDANCE_CLASSIFICATION })),
+        }
+    }
+
     fn from_message(message: impl Into<String>) -> Self {
         let message = message.into();
         let classified = classify_public_error(&message);
@@ -532,6 +543,9 @@ pub(crate) async fn dispatch_tool(
         "team_task_create" => exec_task_create(arguments, scheduler, service, team_id, caller_slot_id).await,
         "team_task_update" => exec_task_update(arguments, scheduler, service, team_id, caller_slot_id).await,
         "team_task_list" => exec_task_list(arguments, scheduler).await,
+        "team_submit_handoff" => {
+            exec_submit_handoff(arguments, scheduler, service, team_id, caller_slot_id, caller_role).await
+        }
         "team_members" => exec_members(scheduler).await,
         "team_rename_agent" => exec_rename_agent(arguments, scheduler, service, team_id).await,
         "team_clear_agent_context" => exec_clear_agent_context(arguments, scheduler, service, team_id).await,
@@ -557,9 +571,18 @@ async fn exec_ask_user(
         .upgrade()
         .ok_or_else(|| ToolCallError::from_message("Team service not available"))?;
     service
-        .ask_user(team_id, caller_slot_id, input.questions)
+        .ask_user(
+            team_id,
+            caller_slot_id,
+            input.questions,
+            input.confirm_requirements.unwrap_or_default(),
+        )
         .await
-        .map_err(|e| ToolCallError::from_message(e.to_string()))
+        .map_err(|e| match e {
+            // Bad questions and confirmation refusals tell the lead how to ask again.
+            TeamError::InvalidRequest(_) => ToolCallError::guidance(e.to_string()),
+            other => ToolCallError::from_message(other.to_string()),
+        })
 }
 
 async fn exec_list_assistants(
@@ -1198,6 +1221,44 @@ async fn maybe_notify_task_owner(
     }
 }
 
+/// Checks the owner a model gave a task. A current member's slot_id is kept; a name that
+/// matches exactly one member becomes that member's slot_id; anything else is refused with
+/// the member list. A lead once spliced two slot ids into one owner, and the task waited six
+/// minutes with nobody to wake. A blank owner passes through unchanged.
+async fn resolve_task_owner(
+    scheduler: &TeammateManager,
+    owner: Option<String>,
+) -> Result<Option<String>, ToolCallError> {
+    let Some(raw) = owner else {
+        return Ok(None);
+    };
+    let wanted = raw.trim();
+    if wanted.is_empty() {
+        return Ok(Some(raw));
+    }
+    let agents = scheduler.list_agents().await;
+    if agents.iter().any(|agent| agent.slot_id == wanted) {
+        return Ok(Some(wanted.to_owned()));
+    }
+    let by_name: Vec<&TeamAgent> = agents
+        .iter()
+        .filter(|agent| agent.name.trim().eq_ignore_ascii_case(wanted))
+        .collect();
+    if let [agent] = by_name.as_slice() {
+        return Ok(Some(agent.slot_id.clone()));
+    }
+    let mut members: Vec<String> = agents
+        .iter()
+        .map(|agent| format!("{} (slot_id {})", agent.name, agent.slot_id))
+        .collect();
+    members.sort();
+    Err(ToolCallError::guidance(format!(
+        "Unknown task owner \"{wanted}\": the owner must be the slot_id of a current team member. Members: {}. \
+         Nothing was changed; call the tool again with one of these slot_ids.",
+        members.join(", ")
+    )))
+}
+
 async fn exec_task_create(
     args: &Value,
     scheduler: &TeammateManager,
@@ -1205,18 +1266,71 @@ async fn exec_task_create(
     team_id: &str,
     caller_slot_id: &str,
 ) -> Result<String, ToolCallError> {
-    let input: TaskCreateInput = serde_json::from_value(args.clone())
+    let mut input: TaskCreateInput = serde_json::from_value(args.clone())
         .map_err(|e| ToolCallError::from_message(format!("Invalid params: {e}")))?;
+    input.owner = resolve_task_owner(scheduler, input.owner.take()).await?;
+    let kind = match input.kind.as_deref().map(str::trim).filter(|kind| !kind.is_empty()) {
+        None => None,
+        Some(kind) if kind.eq_ignore_ascii_case(crate::orchestration::TASK_KIND_EVALUATE) => {
+            Some(crate::orchestration::TASK_KIND_EVALUATE.to_owned())
+        }
+        Some(other) => {
+            return Err(ToolCallError::guidance(format!(
+                "Invalid params: kind accepts only \"evaluate\", not \"{other}\"; leave it out for other tasks"
+            )));
+        }
+    };
+
+    let meta = crate::orchestration::TeamTaskOrchestrationMeta {
+        requirement_key: input
+            .requirement_key
+            .map(|k| k.trim().to_ascii_uppercase())
+            .filter(|k| !k.is_empty()),
+        kind,
+        batch_id: input.batch_id.map(|b| b.trim().to_owned()).filter(|b| !b.is_empty()),
+        delivery_stage: None,
+        handoff: None,
+        resource_locks: input.resource_locks.unwrap_or_default(),
+    };
+    if let Some(svc) = service.upgrade() {
+        let keys = crate::orchestration::requirement_keys_for(&input.subject, meta.requirement_key.as_deref());
+        let brief =
+            crate::requirement_gate::check_task_assignment(&svc, scheduler, team_id, input.owner.as_deref(), &keys)
+                .await
+                .map_err(ToolCallError::guidance)?;
+        // The member reads the user's own words, not only the lead's retelling.
+        if let Some(brief) = brief {
+            input.description = Some(crate::requirement_gate::with_brief(
+                input.description.as_deref(),
+                &brief,
+            ));
+        }
+    }
+    let metadata = if meta.requirement_key.is_some()
+        || meta.kind.is_some()
+        || meta.batch_id.is_some()
+        || !meta.resource_locks.is_empty()
+    {
+        Some(meta.merge_into(None))
+    } else {
+        None
+    };
 
     let task = scheduler
-        .create_task(
+        .create_task_with_metadata(
             &input.subject,
             input.description.as_deref(),
             input.owner.as_deref(),
             &input.blocked_by.unwrap_or_default(),
+            metadata,
         )
         .await
         .map_err(|e| ToolCallError::from_message(e.to_string()))?;
+
+    if let Some(svc) = service.upgrade() {
+        svc.governance().reset_idle_poll_counter(team_id, caller_slot_id);
+        svc.sync_batches_best_effort(team_id).await;
+    }
 
     // Assigning a task to a teammate notifies and wakes it (gated: skips blocked
     // tasks, which wake later via the upstream-completion unblock path).
@@ -1232,8 +1346,28 @@ async fn exec_task_update(
     team_id: &str,
     caller_slot_id: &str,
 ) -> Result<String, ToolCallError> {
-    let input: TaskUpdateInput = serde_json::from_value(args.clone())
+    let mut input: TaskUpdateInput = serde_json::from_value(args.clone())
         .map_err(|e| ToolCallError::from_message(format!("Invalid params: {e}")))?;
+    input.owner = resolve_task_owner(scheduler, input.owner.take()).await?;
+    if input.owner.is_some()
+        && let Some(svc) = service.upgrade()
+    {
+        let tasks = scheduler
+            .list_tasks()
+            .await
+            .map_err(|e| ToolCallError::from_message(e.to_string()))?;
+        if let Some(task) = tasks.iter().find(|task| task.id == input.task_id) {
+            let keys = crate::orchestration::extract_task_requirement_keys(task);
+            let brief =
+                crate::requirement_gate::check_task_assignment(&svc, scheduler, team_id, input.owner.as_deref(), &keys)
+                    .await
+                    .map_err(ToolCallError::guidance)?;
+            if let Some(brief) = brief {
+                let base = input.description.as_deref().or(task.description.as_deref());
+                input.description = Some(crate::requirement_gate::with_brief(base, &brief));
+            }
+        }
+    }
 
     let reassigned = input.owner.is_some();
     let completed = input.status.as_deref() == Some("completed");
@@ -1248,6 +1382,16 @@ async fn exec_task_update(
         )
         .await
         .map_err(|e| ToolCallError::from_message(e.to_string()))?;
+
+    if let Some(svc) = service.upgrade() {
+        svc.governance().reset_idle_poll_counter(team_id, caller_slot_id);
+        if completed {
+            svc.governance().release_grants_for_task(team_id, &task.id);
+            svc.governance().release_resource_locks_for_task(team_id, &task.id);
+            svc.notify_slot_capacity_released(team_id);
+        }
+        svc.sync_batches_best_effort(team_id).await;
+    }
 
     // A (re)assignment to a teammate notifies the new owner.
     if reassigned {
@@ -1266,6 +1410,125 @@ async fn exec_task_update(
     }
 
     json_text(&json!({ "status": "ok", "task": task_json(&task) }))
+}
+
+async fn exec_submit_handoff(
+    args: &Value,
+    scheduler: &TeammateManager,
+    service: &Weak<TeamSessionService>,
+    team_id: &str,
+    caller_slot_id: &str,
+    caller_role: TeammateRole,
+) -> Result<String, ToolCallError> {
+    let input: SubmitHandoffInput = serde_json::from_value(args.clone())
+        .map_err(|e| ToolCallError::from_message(format!("Invalid params: {e}")))?;
+    if input.task_id.trim().is_empty() {
+        return Err(ToolCallError::from_message("Invalid params: task_id must not be empty"));
+    }
+    if input.summary.trim().is_empty() {
+        return Err(ToolCallError::from_message("Invalid params: summary must not be empty"));
+    }
+
+    let all_tasks = scheduler
+        .list_tasks()
+        .await
+        .map_err(|e| ToolCallError::from_message(e.to_string()))?;
+    let existing = all_tasks
+        .into_iter()
+        .find(|t| t.id == input.task_id)
+        .ok_or_else(|| ToolCallError::from_message(format!("Task not found: {}", input.task_id)))?;
+
+    if caller_role != TeammateRole::Lead && existing.owner.as_deref().is_some_and(|owner| owner != caller_slot_id) {
+        return Err(ToolCallError::from_message(format!(
+            "Only the task owner or team lead can submit handoff for task {}",
+            input.task_id
+        )));
+    }
+
+    let caller_is_verifier = scheduler
+        .get_agent(caller_slot_id)
+        .await
+        .map(|agent| crate::orchestration::is_verifier_agent(&agent))
+        .unwrap_or(false);
+
+    let next_status = match input.status {
+        aionui_api_types::TeamHandoffStatus::Passed => TaskStatus::Completed,
+        aionui_api_types::TeamHandoffStatus::ChangesRequested if caller_is_verifier => TaskStatus::Completed,
+        aionui_api_types::TeamHandoffStatus::Blocked | aionui_api_types::TeamHandoffStatus::ChangesRequested => {
+            TaskStatus::InProgress
+        }
+    };
+
+    let now = aionui_common::now_ms();
+    let handoff = aionui_api_types::TeamStructuredHandoff {
+        task_id: existing.id.clone(),
+        status: input.status,
+        summary: input.summary.clone(),
+        files_changed: input.files_changed,
+        interfaces: input.interfaces,
+        evidence: input.evidence,
+        card_updated: input.card_updated,
+        open_questions: input.open_questions,
+        concerns: input.concerns,
+        submitted_at: Some(now),
+    };
+
+    // Route the handoff report to the lead (or to the task owner when lead submits).
+    let recipient = if caller_role == TeammateRole::Lead {
+        existing.owner.clone().filter(|owner| owner != caller_slot_id)
+    } else {
+        scheduler
+            .list_agents()
+            .await
+            .into_iter()
+            .find(|a| a.role == TeammateRole::Lead)
+            .map(|a| a.slot_id)
+    };
+
+    let handoff_msg_row = recipient.as_ref().map(|to_slot| aionui_db::models::MailboxMessageRow {
+        id: aionui_common::generate_id(),
+        team_id: team_id.to_owned(),
+        to_agent_id: to_slot.clone(),
+        from_agent_id: caller_slot_id.to_owned(),
+        msg_type: "message".to_owned(),
+        content: crate::orchestration::format_handoff_mailbox_content(&existing, &handoff),
+        summary: Some(handoff.summary.chars().take(120).collect()),
+        files: None,
+        read: false,
+        created_at: now,
+    });
+
+    let (updated_task, unblocked_tasks) = scheduler
+        .submit_handoff(&existing.id, next_status, handoff.clone(), handoff_msg_row.as_ref())
+        .await
+        .map_err(|e| ToolCallError::from_message(e.to_string()))?;
+
+    if let Some(svc) = service.upgrade() {
+        svc.governance().reset_idle_poll_counter(team_id, caller_slot_id);
+        if next_status == TaskStatus::Completed {
+            svc.governance().release_grants_for_task(team_id, &updated_task.id);
+            svc.governance()
+                .release_resource_locks_for_task(team_id, &updated_task.id);
+            svc.notify_slot_capacity_released(team_id);
+        }
+        if let (Some(to_slot), Some(msg)) = (recipient.as_deref(), handoff_msg_row.as_ref()) {
+            let _ = svc
+                .wake_recipient_for_existing_mailbox_message(team_id, caller_slot_id, to_slot, &msg.id)
+                .await;
+        }
+        svc.sync_batches_best_effort(team_id).await;
+    }
+
+    for downstream in &unblocked_tasks {
+        maybe_notify_task_owner(scheduler, service, team_id, caller_slot_id, downstream, "unblock").await;
+    }
+
+    json_text(&json!({
+        "status": "ok",
+        "task": task_json(&updated_task),
+        "handoff": handoff,
+        "unblocked_task_ids": unblocked_tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+    }))
 }
 
 async fn exec_task_list(args: &Value, scheduler: &TeammateManager) -> Result<String, ToolCallError> {
@@ -1881,6 +2144,9 @@ mod tests {
                 blocked_reason: None,
                 team_run_id: Some("run-1".into()),
                 active_message_ids: Vec::new(),
+                turn_step_count: None,
+                session_input_tokens: None,
+                session_output_tokens: None,
             },
         }])
         .unwrap();

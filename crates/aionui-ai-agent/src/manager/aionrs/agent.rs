@@ -139,6 +139,11 @@ impl Drop for AionrsAgentManager {
 }
 
 impl AionrsAgentManager {
+    /// Register a host pre-tool guard on the underlying `aionrs` engine.
+    pub async fn set_pre_tool_guard(&self, guard: Arc<dyn aion_agent::pre_tool_guard::PreToolGuard>) {
+        self.engine.lock().await.set_pre_tool_guard(guard);
+    }
+
     /// Refresh the shared built-in tool workspace before starting a new turn.
     pub async fn update_workspace_context(
         &self,

@@ -71,12 +71,12 @@ aionui-assistant = { path = "crates/aionui-assistant" }
 aionui-app = { path = "crates/aionui-app" }
 
 # Woody's workspace-aware runtime, pinned so a clean checkout builds the same SDK.
-aion-agent = { git = "https://github.com/YYH930477157/aionrs.git", rev = "2eb00c3e0d01cb1d4c1776ed22636962730f0a07" }
-aion-providers = { git = "https://github.com/YYH930477157/aionrs.git", rev = "2eb00c3e0d01cb1d4c1776ed22636962730f0a07" }
-aion-types = { git = "https://github.com/YYH930477157/aionrs.git", rev = "2eb00c3e0d01cb1d4c1776ed22636962730f0a07" }
-aion-protocol = { git = "https://github.com/YYH930477157/aionrs.git", rev = "2eb00c3e0d01cb1d4c1776ed22636962730f0a07" }
-aion-config = { git = "https://github.com/YYH930477157/aionrs.git", rev = "2eb00c3e0d01cb1d4c1776ed22636962730f0a07" }
-aion-mcp = { git = "https://github.com/YYH930477157/aionrs.git", rev = "2eb00c3e0d01cb1d4c1776ed22636962730f0a07" }
+aion-agent = { git = "https://github.com/YYH930477157/aionrs.git", rev = "a59b0c1b8fed7a246b03dbb05ee40820b598ac46" }
+aion-providers = { git = "https://github.com/YYH930477157/aionrs.git", rev = "a59b0c1b8fed7a246b03dbb05ee40820b598ac46" }
+aion-types = { git = "https://github.com/YYH930477157/aionrs.git", rev = "a59b0c1b8fed7a246b03dbb05ee40820b598ac46" }
+aion-protocol = { git = "https://github.com/YYH930477157/aionrs.git", rev = "a59b0c1b8fed7a246b03dbb05ee40820b598ac46" }
+aion-config = { git = "https://github.com/YYH930477157/aionrs.git", rev = "a59b0c1b8fed7a246b03dbb05ee40820b598ac46" }
+aion-mcp = { git = "https://github.com/YYH930477157/aionrs.git", rev = "a59b0c1b8fed7a246b03dbb05ee40820b598ac46" }
 
 # Core framework
 tokio = { version = "1", features = ["full"] }

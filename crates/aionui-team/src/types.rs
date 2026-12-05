@@ -1,6 +1,9 @@
 use std::fmt;
 
-use aionui_api_types::{TeamAgentResponse, TeamContextResetAvailability, TeamContextResetCapability, TeamResponse};
+use aionui_api_types::{
+    TeamAgentResponse, TeamContextResetAvailability, TeamContextResetCapability, TeamGuardrails, TeamMemberWritePolicy,
+    TeamResponse,
+};
 use aionui_common::TimestampMs;
 use serde::{Deserialize, Serialize};
 
@@ -113,6 +116,8 @@ pub struct TeamAgent {
     pub conversation_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "cliPath")]
     pub cli_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_policy: Option<TeamMemberWritePolicy>,
 }
 
 impl TeamAgent {
@@ -145,6 +150,7 @@ impl TeamAgent {
                     availability: TeamContextResetAvailability::Unsupported,
                 }
             },
+            write_policy: self.write_policy.clone(),
         }
     }
 }
@@ -161,6 +167,8 @@ pub struct Team {
     pub agents: Vec<TeamAgent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lead_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardrails: Option<TeamGuardrails>,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
 }
@@ -286,12 +294,18 @@ use aionui_db::models::{MailboxMessageRow, TeamRow, TeamTaskRow};
 impl Team {
     pub fn from_row(row: &TeamRow) -> Result<Self, serde_json::Error> {
         let agents: Vec<TeamAgent> = serde_json::from_str(&row.agents)?;
+        let guardrails: Option<TeamGuardrails> = row
+            .guardrails_json
+            .as_deref()
+            .filter(|raw| !raw.trim().is_empty())
+            .and_then(|raw| serde_json::from_str(raw).ok());
         Ok(Self {
             id: row.id.clone(),
             name: row.name.clone(),
             workspace: row.workspace.clone(),
             agents,
             lead_agent_id: row.lead_agent_id.clone(),
+            guardrails,
             created_at: row.created_at,
             updated_at: row.updated_at,
         })
@@ -304,6 +318,7 @@ impl Team {
             workspace: self.workspace.clone(),
             assistants: self.agents.iter().map(|a| a.to_response()).collect(),
             leader_assistant_id: self.lead_agent_id.clone(),
+            guardrails: self.guardrails.clone(),
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
@@ -535,6 +550,7 @@ mod tests {
             status: Some(TeammateStatus::Working),
             conversation_type: None,
             cli_path: None,
+            write_policy: None,
         };
         let resp = agent.to_response();
         assert_eq!(resp.slot_id, "s1");
@@ -557,6 +573,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            write_policy: None,
         };
 
         let resp = agent.to_response_with_icon(Some("/api/assets/logos/ai-major/claude.svg".into()));
@@ -577,6 +594,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            write_policy: None,
         };
         let json = serde_json::to_string(&agent).unwrap();
         let parsed: TeamAgent = serde_json::from_str(&json).unwrap();
@@ -596,6 +614,7 @@ mod tests {
             status: Some(TeammateStatus::Idle),
             conversation_type: None,
             cli_path: None,
+            write_policy: None,
         };
         let val = serde_json::to_value(&agent).unwrap();
         assert!(val.get("slot_id").is_some());
@@ -640,6 +659,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            write_policy: None,
         }])
         .unwrap();
         let row = TeamRow {
@@ -656,6 +676,7 @@ mod tests {
             updated_at: 2000,
             project_id: None,
             folder_id: None,
+            guardrails_json: None,
         };
         let team = Team::from_row(&row).unwrap();
         assert_eq!(team.id, "t1");
@@ -681,10 +702,12 @@ mod tests {
                 status: Some(TeammateStatus::Idle),
                 conversation_type: None,
                 cli_path: None,
+                write_policy: None,
             }],
             lead_agent_id: Some("s1".into()),
             created_at: 1000,
             updated_at: 2000,
+            guardrails: None,
         };
         let resp = team.to_response();
         assert_eq!(resp.id, "t1");
@@ -712,6 +735,7 @@ mod tests {
             updated_at: 0,
             project_id: None,
             folder_id: None,
+            guardrails_json: None,
         };
         assert!(Team::from_row(&row).is_err());
     }

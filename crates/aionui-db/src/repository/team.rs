@@ -1,5 +1,7 @@
 use crate::error::DbError;
-use crate::models::{MailboxMessageRow, TeamRow, TeamTaskRow};
+use crate::models::{
+    MailboxMessageRow, TeamBatchRow, TeamRequirementConfirmationRow, TeamRequirementRow, TeamRow, TeamTaskRow,
+};
 
 /// Sort/paging direction for the activity feed cursor queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +32,8 @@ pub struct UpdateTeamParams {
     /// Project binding (project-bind side branch); `Some` sets the column.
     pub project_id: Option<String>,
     pub folder_id: Option<String>,
+    /// JSON-serialized `TeamGuardrails`; `Some` overwrites `guardrails_json`.
+    pub guardrails_json: Option<String>,
 }
 
 /// Parameters for updating a task record.
@@ -236,4 +240,103 @@ pub trait ITeamRepository: Send + Sync {
 
     /// Deletes all tasks belonging to a team.
     async fn delete_tasks_by_team(&self, user_id: &str, team_id: &str) -> Result<(), DbError>;
+
+    // ── Atomic Handoff & Convoy Batches (Phase 3) ────────────────────
+
+    /// Atomically updates a task's status & metadata (including structured handoff),
+    /// unblocks any downstream tasks in `blocks` when `status == "completed"`, and
+    /// optionally inserts the handoff mailbox message inside a single transaction.
+    ///
+    /// Returns the IDs of downstream tasks whose `blocked_by` list changed.
+    async fn submit_task_handoff(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        task_id: &str,
+        status: &str,
+        metadata_json: &str,
+        handoff_message: Option<&MailboxMessageRow>,
+    ) -> Result<Vec<String>, DbError> {
+        let existing = self
+            .find_task_by_id(user_id, team_id, task_id)
+            .await?
+            .ok_or_else(|| DbError::NotFound(format!("task {task_id}")))?;
+        self.update_task(
+            user_id,
+            team_id,
+            task_id,
+            &UpdateTaskParams {
+                status: Some(status.to_owned()),
+                metadata: Some(metadata_json.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let mut unblocked = Vec::new();
+        if status == "completed" {
+            let blocks: Vec<String> = serde_json::from_str(&existing.blocks).unwrap_or_default();
+            for downstream_id in blocks {
+                self.remove_from_blocked_by(user_id, team_id, &downstream_id, task_id)
+                    .await?;
+                unblocked.push(downstream_id);
+            }
+        }
+        if let Some(msg) = handoff_message {
+            self.write_message(user_id, msg).await?;
+        }
+        Ok(unblocked)
+    }
+
+    /// Inserts or updates a Convoy batch row for a team.
+    async fn upsert_batch(&self, _user_id: &str, _row: &TeamBatchRow) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    /// Lists Convoy batches owned by `user_id` for `team_id`, ordered by creation time ascending.
+    async fn list_batches_by_team(&self, _user_id: &str, _team_id: &str) -> Result<Vec<TeamBatchRow>, DbError> {
+        Ok(Vec::new())
+    }
+
+    /// Inserts or updates a Convoy requirement row.
+    async fn upsert_requirement(&self, _user_id: &str, _row: &TeamRequirementRow) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    /// Lists requirements belonging to `batch_id` (user-scoped), ordered by creation time ascending.
+    async fn list_requirements_by_batch(
+        &self,
+        _user_id: &str,
+        _team_id: &str,
+        _batch_id: &str,
+    ) -> Result<Vec<TeamRequirementRow>, DbError> {
+        Ok(Vec::new())
+    }
+
+    /// Deletes all Convoy batches (and cascading requirements) for a team.
+    async fn delete_batches_by_team(&self, _user_id: &str, _team_id: &str) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    /// Inserts or replaces the user's confirmation state of one requirement key.
+    async fn upsert_requirement_confirmation(
+        &self,
+        _user_id: &str,
+        _row: &TeamRequirementConfirmationRow,
+    ) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    /// Lists the confirmation state of every requirement key of `team_id` (user-scoped).
+    async fn list_requirement_confirmations(
+        &self,
+        _user_id: &str,
+        _team_id: &str,
+    ) -> Result<Vec<TeamRequirementConfirmationRow>, DbError> {
+        Ok(Vec::new())
+    }
+
+    /// Deletes every requirement confirmation of a team.
+    async fn delete_requirement_confirmations_by_team(&self, _user_id: &str, _team_id: &str) -> Result<(), DbError> {
+        Ok(())
+    }
 }

@@ -228,6 +228,7 @@ pub(crate) struct TeamTaskArgs {
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum TeamTaskCommand {
     Create,
+    Handoff,
     Update,
     List,
     #[command(external_subcommand)]

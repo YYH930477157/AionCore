@@ -1,15 +1,17 @@
 use std::sync::Arc;
 
-use aionui_api_types::TeamTaskChange;
+use aionui_api_types::{TeamMailboxChange, TeamStructuredHandoff, TeamTaskChange};
 use aionui_common::{generate_id, now_ms};
 use aionui_db::ITeamRepository;
 use aionui_db::UpdateTaskParams;
-use aionui_db::models::TeamTaskRow;
+use aionui_db::models::{MailboxMessageRow, TeamTaskRow};
 use tracing::debug;
 
-use crate::activity_mapping::task_to_response;
+use crate::activity_mapping::{mailbox_row_to_response, task_to_response};
 use crate::error::TeamError;
 use crate::events::TeamEventEmitter;
+use crate::governance::TeamGovernanceRegistry;
+use crate::orchestration::TeamTaskOrchestrationMeta;
 use crate::types::{TaskStatus, TeamTask};
 
 pub struct TaskBoard {
@@ -18,6 +20,9 @@ pub struct TaskBoard {
     /// `team.taskChanged`. Absent in unit tests that use [`TaskBoard::new`]
     /// directly.
     events: Option<Arc<TeamEventEmitter>>,
+    /// Optional governance registry told about every created or changed task, so the write
+    /// guard knows which members have open tasks and which of those are evaluations.
+    governance: Option<Arc<TeamGovernanceRegistry>>,
     user_id: String,
 }
 
@@ -40,6 +45,7 @@ impl TaskBoard {
         Self {
             repo,
             events: None,
+            governance: None,
             user_id: user_id.into(),
         }
     }
@@ -50,6 +56,27 @@ impl TaskBoard {
         self
     }
 
+    /// Attaches the governance registry that tracks open tasks for the write guard.
+    pub fn with_governance(mut self, governance: Arc<TeamGovernanceRegistry>) -> Self {
+        self.governance = Some(governance);
+        self
+    }
+
+    /// Loads the team's tasks into the governance registry (on session start).
+    pub async fn seed_governance(&self, team_id: &str) -> Result<(), TeamError> {
+        if let Some(governance) = &self.governance {
+            let tasks = self.list_tasks(team_id).await?;
+            governance.seed_tasks(team_id, &tasks);
+        }
+        Ok(())
+    }
+
+    fn note_task(&self, task: &TeamTask) {
+        if let Some(governance) = &self.governance {
+            governance.note_task(&task.team_id, task);
+        }
+    }
+
     pub async fn create_task(
         &self,
         team_id: &str,
@@ -57,6 +84,19 @@ impl TaskBoard {
         description: Option<&str>,
         owner: Option<&str>,
         blocked_by: &[String],
+    ) -> Result<TeamTask, TeamError> {
+        self.create_task_with_metadata(team_id, subject, description, owner, blocked_by, None)
+            .await
+    }
+
+    pub async fn create_task_with_metadata(
+        &self,
+        team_id: &str,
+        subject: &str,
+        description: Option<&str>,
+        owner: Option<&str>,
+        blocked_by: &[String],
+        metadata: Option<serde_json::Value>,
     ) -> Result<TeamTask, TeamError> {
         for dep_id in blocked_by {
             let dep = self.repo.find_task_by_id(&self.user_id, team_id, dep_id).await?;
@@ -68,6 +108,7 @@ impl TaskBoard {
         let task_id = generate_id();
         let now = now_ms();
         let blocked_by_json = serde_json::to_string(blocked_by)?;
+        let metadata_json = metadata.as_ref().map(serde_json::to_string).transpose()?;
 
         let row = TeamTaskRow {
             id: task_id.clone(),
@@ -78,7 +119,7 @@ impl TaskBoard {
             owner: owner.map(str::to_owned),
             blocked_by: blocked_by_json,
             blocks: "[]".to_owned(),
-            metadata: None,
+            metadata: metadata_json,
             created_at: now,
             updated_at: now,
         };
@@ -94,10 +135,83 @@ impl TaskBoard {
         debug!(team_id, task_id = %task_id, subject, "task created");
 
         let task = TeamTask::from_row(&row).map_err(TeamError::Json)?;
+        self.note_task(&task);
         if let Some(events) = &self.events {
             events.broadcast_task_changed(task_to_response(&task), TeamTaskChange::Created);
         }
         Ok(task)
+    }
+
+    /// Atomically commits a structured handoff, transitions the task status,
+    /// unblocks downstream `blocked_by` tasks when `next_status == Completed`,
+    /// and writes the optional handoff mailbox message in a single DB transaction.
+    pub async fn submit_handoff(
+        &self,
+        team_id: &str,
+        task_id: &str,
+        next_status: TaskStatus,
+        handoff: TeamStructuredHandoff,
+        handoff_message: Option<&MailboxMessageRow>,
+    ) -> Result<(TeamTask, Vec<TeamTask>), TeamError> {
+        let existing_row = self
+            .repo
+            .find_task_by_id(&self.user_id, team_id, task_id)
+            .await?
+            .ok_or_else(|| TeamError::TaskNotFound(task_id.to_owned()))?;
+        let existing_meta_value: Option<serde_json::Value> =
+            existing_row.metadata.as_deref().map(serde_json::from_str).transpose()?;
+        let mut meta = TeamTaskOrchestrationMeta::from_metadata(existing_meta_value.as_ref());
+        meta.handoff = Some(handoff);
+        let merged = meta.merge_into(existing_meta_value.as_ref());
+        let merged_json = serde_json::to_string(&merged)?;
+
+        let unblocked_ids = self
+            .repo
+            .submit_task_handoff(
+                &self.user_id,
+                team_id,
+                task_id,
+                &next_status.to_string(),
+                &merged_json,
+                handoff_message,
+            )
+            .await?;
+
+        let updated_row = self
+            .repo
+            .find_task_by_id(&self.user_id, team_id, task_id)
+            .await?
+            .ok_or_else(|| TeamError::TaskNotFound(task_id.to_owned()))?;
+        let updated_task = TeamTask::from_row(&updated_row).map_err(TeamError::Json)?;
+        self.note_task(&updated_task);
+
+        if let Some(events) = &self.events {
+            events.broadcast_task_changed(task_to_response(&updated_task), TeamTaskChange::Updated);
+            if let Some(msg) = handoff_message {
+                events.broadcast_mailbox_changed(mailbox_row_to_response(msg), TeamMailboxChange::Created);
+            }
+        }
+
+        let mut unblocked_tasks = Vec::with_capacity(unblocked_ids.len());
+        for downstream_id in unblocked_ids {
+            if let Ok(Some(row)) = self.repo.find_task_by_id(&self.user_id, team_id, &downstream_id).await
+                && let Ok(downstream_task) = TeamTask::from_row(&row)
+            {
+                if let Some(events) = &self.events {
+                    events.broadcast_task_changed(task_to_response(&downstream_task), TeamTaskChange::Updated);
+                }
+                unblocked_tasks.push(downstream_task);
+            }
+        }
+
+        debug!(
+            team_id,
+            task_id,
+            status = %next_status,
+            unblocked_count = unblocked_tasks.len(),
+            "atomic task handoff committed"
+        );
+        Ok((updated_task, unblocked_tasks))
     }
 
     pub async fn update_task(&self, team_id: &str, task_id: &str, update: &TaskUpdate) -> Result<TeamTask, TeamError> {
@@ -130,6 +244,7 @@ impl TaskBoard {
         debug!(team_id, task_id, "task updated");
 
         let task = TeamTask::from_row(&updated).map_err(TeamError::Json)?;
+        self.note_task(&task);
         // Deletion is modeled as an update to `status=deleted`, not a separate
         // removed event; the frontend filters/removes by status.
         if let Some(events) = &self.events {
@@ -380,6 +495,84 @@ mod tests {
 
         let result = board.create_task("t1", "X", None, None, &["nonexistent".into()]).await;
         assert!(matches!(result, Err(TeamError::BlockedTaskNotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn the_board_keeps_the_write_guard_told_of_open_tasks() {
+        use aionui_ai_agent::{ConversationToolGuard, ToolGuardDecision};
+        use aionui_api_types::TeamGuardrails;
+
+        let repo = Arc::new(MockTeamRepo::new());
+        let governance = Arc::new(TeamGovernanceRegistry::new());
+        let expert = crate::types::TeamAgent {
+            slot_id: "slot-alarm".into(),
+            name: "Alarm Expert".into(),
+            role: crate::types::TeammateRole::Teammate,
+            conversation_id: "conv-alarm".into(),
+            backend: "aionrs".into(),
+            model: "default".into(),
+            assistant_id: None,
+            status: None,
+            conversation_type: None,
+            cli_path: None,
+            write_policy: None,
+        };
+        governance.sync_team(
+            "t1",
+            "system_default_user",
+            "/ws",
+            Some(TeamGuardrails {
+                require_requirement_confirmation: Some(true),
+                ..Default::default()
+            }),
+            &[expert],
+            None,
+        );
+        let board = TaskBoard::new(repo).with_governance(governance.clone());
+        board.seed_governance("t1").await.unwrap();
+        let edit = || {
+            governance.check_tool_call(
+                "conv-alarm",
+                "/ws",
+                "Write",
+                &serde_json::json!({ "file_path": "alarm/alarm.c", "content": "x" }),
+            )
+        };
+        assert!(matches!(edit(), ToolGuardDecision::Deny(msg) if msg.contains("TEAM_WRITE_TASK_REQUIRED")));
+
+        let evaluation = board
+            .create_task_with_metadata(
+                "t1",
+                "[R1] Evaluate the alarm change",
+                None,
+                Some("slot-alarm"),
+                &[],
+                Some(serde_json::json!({ "kind": "evaluate" })),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(edit(), ToolGuardDecision::Deny(msg) if msg.contains("TEAM_WRITE_EVALUATION_ONLY")));
+
+        let change = board
+            .create_task("t1", "[R1] Change the alarm", None, Some("slot-alarm"), &[])
+            .await
+            .unwrap();
+        assert_eq!(edit(), ToolGuardDecision::Allow);
+
+        for task in [&evaluation, &change] {
+            board
+                .update_task(
+                    "t1",
+                    &task.id,
+                    &TaskUpdate {
+                        status: Some(TaskStatus::Completed),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        assert!(matches!(edit(), ToolGuardDecision::Deny(msg) if msg.contains("TEAM_WRITE_TASK_REQUIRED")));
     }
 
     #[tokio::test]

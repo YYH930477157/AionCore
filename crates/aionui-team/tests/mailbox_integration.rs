@@ -32,6 +32,7 @@ async fn setup() -> (Mailbox, aionui_db::Database) {
             updated_at: now_ms(),
             project_id: None,
             folder_id: None,
+            guardrails_json: None,
         })
         .await
         .unwrap();

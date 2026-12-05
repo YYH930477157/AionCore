@@ -81,6 +81,7 @@ mod tests {
                 ("team_send_message".to_owned(), TeamToolPermission::AnyTeamAgent),
                 ("team_interrupt_agent".to_owned(), TeamToolPermission::LeadOnly),
                 ("team_task_create".to_owned(), TeamToolPermission::AnyTeamAgent),
+                ("team_submit_handoff".to_owned(), TeamToolPermission::AnyTeamAgent),
                 ("team_task_update".to_owned(), TeamToolPermission::AnyTeamAgent),
                 ("team_task_list".to_owned(), TeamToolPermission::AnyTeamAgent),
                 ("team_list_assistants".to_owned(), TeamToolPermission::AnyTeamAgent),

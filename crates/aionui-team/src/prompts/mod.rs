@@ -166,6 +166,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            write_policy: None,
         }
     }
 
@@ -181,6 +182,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            write_policy: None,
         }
     }
 

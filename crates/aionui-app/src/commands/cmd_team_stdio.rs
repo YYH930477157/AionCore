@@ -16,6 +16,7 @@
 // error paths, so the size is accepted over restructuring the error type.
 #![allow(clippy::result_large_err)]
 
+use std::borrow::Cow;
 use std::process::ExitCode;
 
 use crate::commands::error::{CliBoundaryCode, CliBoundaryError, missing_env, parse_required_port};
@@ -181,6 +182,61 @@ struct TaskCreateParams {
     /// Task IDs this task depends on.
     #[serde(default)]
     blocked_by: Option<Vec<String>>,
+    /// Optional Convoy requirement key (e.g. R1, R2).
+    #[serde(default)]
+    requirement_key: Option<String>,
+    /// evaluate: a read-only evaluation of a change before it is planned; it changes no file and
+    /// does not count as rework, and the engine refuses its owner's changes to project files while
+    /// all its open tasks are evaluations. Never put the change itself in an evaluation task.
+    /// Leave it out for other tasks.
+    #[serde(default)]
+    kind: Option<String>,
+    /// Optional Convoy batch ID.
+    #[serde(default)]
+    batch_id: Option<String>,
+    /// Optional exclusive resource locks required (e.g. hardware:serial).
+    #[serde(default)]
+    resource_locks: Option<Vec<String>>,
+}
+
+/// Handoff verdict accepted by `team_submit_handoff`.
+#[derive(Debug, Clone, Copy, Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum HandoffStatusParam {
+    Passed,
+    Blocked,
+    ChangesRequested,
+}
+
+#[derive(Debug, Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SubmitHandoffParams {
+    /// Task ID being handed off.
+    task_id: String,
+    /// Handoff verdict. A check of a requirement: passed when the change does what the user
+    /// confirmed (list in concerns what the user should still know), changes_requested when it does not.
+    status: HandoffStatusParam,
+    /// Concise structured summary of changes or verification findings.
+    summary: String,
+    /// Workspace-relative paths modified during this task.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    files_changed: Vec<String>,
+    /// Affected interfaces, structs, or cross-module boundaries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    interfaces: Vec<String>,
+    /// Verification evidence items (e.g. Checked (src/a.c:42)).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    evidence: Vec<String>,
+    /// Whether the owning module knowledge card was updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    card_updated: Option<bool>,
+    /// Unresolved questions requiring lead or user decision.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    open_questions: Vec<String>,
+    /// With passed: what the user should know before accepting, such as a change without precedent
+    /// in the code or a risk; the user sees them on the acceptance card.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    concerns: Vec<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -287,6 +343,10 @@ struct AskUserQuestionParams {
 struct AskUserParams {
     /// Questions to ask, in order (1-4).
     questions: Vec<AskUserQuestionParams>,
+    /// Requirement numbers (R1, R2, ...) the last question confirms, one per requirement the user
+    /// listed; that question then has exactly one option meaning confirmed.
+    #[serde(default)]
+    confirm_requirements: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -384,9 +444,27 @@ impl TeamStdioServer {
                 "description": params.description,
                 "owner": params.owner,
                 "blocked_by": params.blocked_by,
+                "requirement_key": params.requirement_key,
+                "kind": params.kind,
+                "batch_id": params.batch_id,
+                "resource_locks": params.resource_locks,
             }),
         )
         .await
+    }
+
+    #[tool(
+        name = "team_submit_handoff",
+        description = "Atomically submit a structured handoff report and advance or complete the task in a single transaction, unblocking downstream tasks and notifying the lead."
+    )]
+    async fn submit_handoff(&self, Parameters(params): Parameters<SubmitHandoffParams>) -> CallToolResult {
+        match serde_json::to_value(&params) {
+            Ok(arguments) => self.forward_to_tcp("team_submit_handoff", &arguments).await,
+            Err(_) => {
+                let err = json_serialize_error();
+                tool_error(err.code(), tool_error_message(err.code()), None, None)
+            }
+        }
     }
 
     #[tool(
@@ -467,11 +545,18 @@ Usage notes:
 - Set multiple=true when several options may be picked together.
 - Ask everything you need in one call instead of several calls in a row.
 - Do not ask what the conversation, the task board or the code already answers, and do not use it to report results.
-- Your turn waits until the user answers. The result lists each question with the chosen answers; if the user dismisses the dialog, end your turn and wait for their next message."
+- Your turn waits until the user answers. The result lists each question with the chosen answers; if the user dismisses the dialog, end your turn and wait for their next message.
+- To have the user confirm requirements, set confirm_requirements to their numbers (for example [\"R1\", \"R2\"]) and make the last question ask whether your understanding is right, with exactly one option meaning confirmed. The engine records the result: picking that option confirms; text alone asks for changes, and a second call for the same requirements confirms whatever the answer. There is no third round. In teams that require it, members get no task for a requirement until it is confirmed."
     )]
     async fn ask_user(&self, Parameters(params): Parameters<AskUserParams>) -> CallToolResult {
-        self.forward_to_tcp("team_ask_user", &serde_json::json!({ "questions": params.questions }))
-            .await
+        self.forward_to_tcp(
+            "team_ask_user",
+            &serde_json::json!({
+                "questions": params.questions,
+                "confirm_requirements": params.confirm_requirements,
+            }),
+        )
+        .await
     }
 
     #[tool(
@@ -620,7 +705,7 @@ enum ToolForwardError {
     Boundary(CliBoundaryError),
     Tool {
         code: CliBoundaryCode,
-        message: &'static str,
+        message: Cow<'static, str>,
         upstream_code: Option<serde_json::Value>,
         domain_code: Option<serde_json::Value>,
     },
@@ -651,27 +736,47 @@ fn parse_tool_response(text: &str) -> Result<String, ToolForwardError> {
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
     {
-        return Err(remote_tool_error(
-            extract_nested_code(result, &["structuredContent", "upstreamCode"])
-                .or_else(|| extract_nested_code(result, &["upstreamCode"])),
-            extract_nested_code(result, &["structuredContent", "domainCode"])
-                .or_else(|| extract_nested_code(result, &["structuredContent", "code"]))
-                .or_else(|| extract_nested_code(result, &["structuredContent", "errorCode"]))
-                .or_else(|| extract_nested_code(result, &["domainCode"]))
-                .or_else(|| extract_nested_code(result, &["code"]))
-                .or_else(|| extract_nested_code(result, &["errorCode"])),
-        ));
-    }
-    if let Some(content) = result.get("content").and_then(serde_json::Value::as_array) {
-        let text_parts: Vec<&str> = content
-            .iter()
-            .filter_map(|item| item.get("text").and_then(serde_json::Value::as_str))
-            .collect();
-        if !text_parts.is_empty() {
-            return Ok(text_parts.join("\n"));
+        let upstream_code = extract_nested_code(result, &["structuredContent", "upstreamCode"])
+            .or_else(|| extract_nested_code(result, &["upstreamCode"]));
+        let domain_code = extract_nested_code(result, &["structuredContent", "domainCode"])
+            .or_else(|| extract_nested_code(result, &["structuredContent", "code"]))
+            .or_else(|| extract_nested_code(result, &["structuredContent", "errorCode"]))
+            .or_else(|| extract_nested_code(result, &["domainCode"]))
+            .or_else(|| extract_nested_code(result, &["code"]))
+            .or_else(|| extract_nested_code(result, &["errorCode"]));
+        // Error text stays hidden, except refusals AionCore wrote for the agent to act on.
+        if is_guidance_error(result)
+            && let Some(text) = content_text(result)
+        {
+            return Err(ToolForwardError::Tool {
+                code: CliBoundaryCode::McpToolRemoteError,
+                message: Cow::Owned(text),
+                upstream_code,
+                domain_code,
+            });
         }
+        return Err(remote_tool_error(upstream_code, domain_code));
     }
-    Err(tool_response_unexpected().into())
+    content_text(result).ok_or_else(|| tool_response_unexpected().into())
+}
+
+fn content_text(result: &serde_json::Value) -> Option<String> {
+    let content = result.get("content").and_then(serde_json::Value::as_array)?;
+    let text_parts: Vec<&str> = content
+        .iter()
+        .filter_map(|item| item.get("text").and_then(serde_json::Value::as_str))
+        .collect();
+    (!text_parts.is_empty()).then(|| text_parts.join("\n"))
+}
+
+/// Whether AionCore marked a tool error as written for the calling agent.
+fn is_guidance_error(result: &serde_json::Value) -> bool {
+    result
+        .get("structuredContent")
+        .and_then(|structured| structured.get("details"))
+        .and_then(|details| details.get("classification"))
+        .and_then(serde_json::Value::as_str)
+        == Some(aionui_api_types::TEAM_TOOL_GUIDANCE_CLASSIFICATION)
 }
 
 fn parse_json_rpc_success(text: &str) -> Result<serde_json::Value, ToolForwardError> {
@@ -744,7 +849,7 @@ fn remote_tool_error(
 ) -> ToolForwardError {
     ToolForwardError::Tool {
         code: CliBoundaryCode::McpToolRemoteError,
-        message: ERR_TOOL_REMOTE,
+        message: Cow::Borrowed(ERR_TOOL_REMOTE),
         upstream_code,
         domain_code,
     }
@@ -764,10 +869,11 @@ fn tool_success(text: String) -> CallToolResult {
 
 fn tool_error(
     code: CliBoundaryCode,
-    message: &'static str,
+    message: impl Into<Cow<'static, str>>,
     upstream_code: Option<serde_json::Value>,
     domain_code: Option<serde_json::Value>,
 ) -> CallToolResult {
+    let message: Cow<'static, str> = message.into();
     let mut structured = serde_json::json!({
         "code": code.as_str(),
         "message": message,
@@ -918,7 +1024,7 @@ mod tests {
     fn team_stdio_descriptions_match_prompt_registry() {
         let router = TeamStdioServer::tool_router();
         let tools = router.list_all();
-        assert_eq!(tools.len(), 14, "stdio must expose the complete shared registry");
+        assert_eq!(tools.len(), 15, "stdio must expose the complete shared registry");
         let mut actual_names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         actual_names.sort_unstable();
         let mut expected_names: Vec<_> = aionui_team_prompts::tools::team_tool_specs()
@@ -968,6 +1074,169 @@ mod tests {
         let clear_properties = clear.input_schema["properties"].as_object().unwrap();
         assert_eq!(clear_properties.len(), 1);
         assert!(clear_properties.contains_key("slot_id"));
+    }
+
+    /// Members see the team server's tool list but call through this router, so an argument the
+    /// router does not declare is silently dropped. Every registry argument must exist here too.
+    #[test]
+    fn team_stdio_schemas_accept_every_registry_argument() {
+        let router = TeamStdioServer::tool_router();
+        let tools = router.list_all();
+        for descriptor in aionui_api_types::team_tool_descriptors() {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == descriptor.name)
+                .unwrap_or_else(|| panic!("stdio is missing {}", descriptor.name));
+            let stdio_properties = tool.input_schema["properties"].as_object().cloned().unwrap_or_default();
+            let registry_properties = descriptor.input_schema["properties"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            for key in registry_properties.keys() {
+                assert!(
+                    stdio_properties.contains_key(key),
+                    "stdio {} drops the `{key}` argument",
+                    descriptor.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn submit_handoff_params_reject_unknown_fields_and_bad_status() {
+        let parsed = serde_json::from_value::<SubmitHandoffParams>(json!({
+            "task_id": "t-1",
+            "status": "passed",
+            "summary": "done",
+            "verdict": "ok"
+        }));
+        assert!(parsed.unwrap_err().to_string().contains("unknown field"));
+        let parsed = serde_json::from_value::<SubmitHandoffParams>(json!({
+            "task_id": "t-1",
+            "status": "finished",
+            "summary": "done"
+        }));
+        assert!(parsed.is_err(), "status outside the registry enum must be rejected");
+    }
+
+    /// Answers `initialize`, captures the forwarded `tools/call` arguments and replies "ok".
+    async fn capture_forwarded_call(listener: TcpListener) -> serde_json::Value {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _init = read_frame(&mut socket).await.unwrap();
+        let init_response = serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": 1, "result": {} })).unwrap();
+        write_frame(&mut socket, &init_response).await.unwrap();
+        let call = read_frame(&mut socket).await.unwrap();
+        let call_value: serde_json::Value = serde_json::from_slice(&call).unwrap();
+        let tool_response = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": { "content": [{ "type": "text", "text": "ok" }], "isError": false }
+        }))
+        .unwrap();
+        write_frame(&mut socket, &tool_response).await.unwrap();
+        call_value["params"].clone()
+    }
+
+    #[tokio::test]
+    async fn task_create_forwards_requirement_key_and_resource_locks() {
+        let listener = TcpListener::bind((CONNECT_HOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(capture_forwarded_call(listener));
+        let server = TeamStdioServer {
+            port,
+            token: "dummy-token".into(),
+            slot_id: "lead".into(),
+        };
+        let params: TaskCreateParams = serde_json::from_value(json!({
+            "subject": "[R2] flash the board",
+            "owner": "verifier",
+            "requirement_key": "R2",
+            "kind": "evaluate",
+            "batch_id": "batch-1",
+            "resource_locks": ["hardware:serial"]
+        }))
+        .unwrap();
+
+        let result = server.task_create(Parameters(params)).await;
+
+        let forwarded = accept_task.await.unwrap();
+        assert_eq!(result.is_error, Some(false));
+        assert_eq!(forwarded["name"], "team_task_create");
+        let arguments = &forwarded["arguments"];
+        assert_eq!(arguments["subject"], "[R2] flash the board");
+        assert_eq!(arguments["requirement_key"], "R2");
+        assert_eq!(arguments["kind"], "evaluate");
+        assert_eq!(arguments["batch_id"], "batch-1");
+        assert_eq!(arguments["resource_locks"], json!(["hardware:serial"]));
+    }
+
+    #[tokio::test]
+    async fn ask_user_forwards_the_requirements_it_confirms() {
+        let listener = TcpListener::bind((CONNECT_HOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(capture_forwarded_call(listener));
+        let server = TeamStdioServer {
+            port,
+            token: "dummy-token".into(),
+            slot_id: "lead".into(),
+        };
+        let params: AskUserParams = serde_json::from_value(json!({
+            "questions": [{ "question": "Is this right?", "options": [{ "label": "Confirmed, go ahead" }] }],
+            "confirm_requirements": ["R1"]
+        }))
+        .unwrap();
+
+        let result = server.ask_user(Parameters(params)).await;
+
+        let forwarded = accept_task.await.unwrap();
+        assert_eq!(result.is_error, Some(false));
+        assert_eq!(forwarded["name"], "team_ask_user");
+        assert_eq!(forwarded["arguments"]["confirm_requirements"], json!(["R1"]));
+        assert_eq!(forwarded["arguments"]["questions"][0]["question"], "Is this right?");
+    }
+
+    #[tokio::test]
+    async fn submit_handoff_is_forwarded_with_every_field() {
+        let listener = TcpListener::bind((CONNECT_HOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(capture_forwarded_call(listener));
+        let server = TeamStdioServer {
+            port,
+            token: "dummy-token".into(),
+            slot_id: "expert-1".into(),
+        };
+        let params: SubmitHandoffParams = serde_json::from_value(json!({
+            "task_id": "task-9",
+            "status": "changes_requested",
+            "summary": "R1 does not meet",
+            "files_changed": ["src/alarm.c"],
+            "interfaces": ["alarm_poll()"],
+            "evidence": ["Checked (src/alarm.c:4)"],
+            "card_updated": true,
+            "open_questions": ["Which threshold applies?"],
+            "concerns": ["No precedent for the new bit"]
+        }))
+        .unwrap();
+
+        let result = server.submit_handoff(Parameters(params)).await;
+
+        let forwarded = accept_task.await.unwrap();
+        assert_eq!(result.is_error, Some(false));
+        assert_eq!(forwarded["name"], "team_submit_handoff");
+        assert_eq!(
+            forwarded["arguments"],
+            json!({
+                "task_id": "task-9",
+                "status": "changes_requested",
+                "summary": "R1 does not meet",
+                "files_changed": ["src/alarm.c"],
+                "interfaces": ["alarm_poll()"],
+                "evidence": ["Checked (src/alarm.c:4)"],
+                "card_updated": true,
+                "open_questions": ["Which threshold applies?"],
+                "concerns": ["No precedent for the new bit"]
+            })
+        );
     }
 
     #[tokio::test]
@@ -1250,6 +1519,46 @@ mod tests {
         .unwrap();
 
         assert_eq!(result, "first line\nsecond line");
+    }
+
+    #[test]
+    fn parse_tool_response_passes_on_guidance_text_and_hides_other_errors() {
+        let response = |details: serde_json::Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {
+                    "content": [{ "type": "text", "text": "R1 is not confirmed by the user. The task was not assigned." }],
+                    "isError": true,
+                    "structuredContent": {
+                        "code": "runtime_context_missing",
+                        "message": "R1 is not confirmed by the user. The task was not assigned.",
+                        "details": details
+                    }
+                }
+            })
+            .to_string()
+        };
+
+        let guidance = parse_tool_response(&response(json!({ "classification": "guidance" }))).unwrap_err();
+        let ToolForwardError::Tool {
+            code,
+            message,
+            domain_code,
+            ..
+        } = guidance
+        else {
+            panic!("expected tool error");
+        };
+        assert_eq!(code, CliBoundaryCode::McpToolRemoteError);
+        assert_eq!(message, "R1 is not confirmed by the user. The task was not assigned.");
+        assert_eq!(domain_code, Some(json!("runtime_context_missing")));
+
+        let other = parse_tool_response(&response(json!({ "classification": "business_error" }))).unwrap_err();
+        let ToolForwardError::Tool { message, .. } = other else {
+            panic!("expected tool error");
+        };
+        assert_eq!(message, ERR_TOOL_REMOTE);
     }
 
     #[test]

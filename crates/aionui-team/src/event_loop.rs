@@ -191,6 +191,9 @@ enum ExecuteResult {
 }
 
 async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: WakeInput) -> ExecuteResult {
+    ctx.session
+        .wait_for_worker_slot_gate(&ctx.slot_id, input.agent_role)
+        .await;
     ctx.session.mirror_unread_to_conversation(&input).await;
     let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Working).await;
 
@@ -214,6 +217,8 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     let callback_batch = batch.clone();
     let callback_started = started_seen.clone();
     let callback_emitter = ctx.session.team_event_emitter();
+    let callback_governance = ctx.session.governance().clone();
+    let callback_team_id = ctx.team_id.clone();
     let on_started: AgentTurnStartedCallback = Arc::new(move |started: AgentTurnStarted| {
         let coordinator = coordinator.clone();
         let cancellation_port = cancellation_port.clone();
@@ -222,8 +227,11 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         let batch = callback_batch.clone();
         let callback_started = callback_started.clone();
         let emitter = callback_emitter.clone();
+        let governance = callback_governance.clone();
+        let team_id = callback_team_id.clone();
         Box::pin(async move {
             callback_started.store(true, Ordering::SeqCst);
+            governance.reset_turn_metrics(&team_id, &started.slot_id, &started.turn_id);
             match coordinator.mark_started(&batch, &started.turn_id) {
                 StartCommitResult::Accepted => {
                     if let Some(team_run_id) = started.team_run_id {
@@ -298,11 +306,22 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     let turn_result = ctx.turn_port.run_agent_turn(request).await;
     // A question only lives as long as the turn that asked it.
     ctx.session.cancel_questions_for_slot(&ctx.slot_id);
+    let guardrail_pause_reason = ctx
+        .session
+        .governance()
+        .take_tripped_pause_reason(&ctx.team_id, &ctx.slot_id);
+    if let Some(ref reason) = guardrail_pause_reason {
+        let _ = ctx.session.pause_slot_for_guardrail(&ctx.slot_id, reason).await;
+    }
     let outcome = match turn_result {
         Ok(outcome) => outcome,
         Err(error) if !started_seen.load(Ordering::SeqCst) && is_retryable_start_skip(&error) => {
             ctx.session.work_coordinator().retry_start(&batch, "already_running");
             let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
+            ctx.session
+                .governance()
+                .release_resource_locks_for_slot(&ctx.team_id, &ctx.slot_id);
+            ctx.session.release_worker_place(&ctx.slot_id);
             return ExecuteResult::WaitForSignal;
         }
         Err(error) => {
@@ -324,7 +343,15 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
                 }
                 let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
                 finalize_scheduler_turn(ctx).await;
-                return ExecuteResult::ContinueDraining;
+                ctx.session
+                    .governance()
+                    .release_resource_locks_for_slot(&ctx.team_id, &ctx.slot_id);
+                ctx.session.release_worker_place(&ctx.slot_id);
+                return if guardrail_pause_reason.is_some() {
+                    ExecuteResult::WaitForSignal
+                } else {
+                    ExecuteResult::ContinueDraining
+                };
             }
             warn!(
                 team_id = %ctx.team_id,
@@ -336,7 +363,15 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
             let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_start_failed");
             finalize_failed_delivery(ctx, &batch, &failure).await;
             let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
-            return ExecuteResult::ContinueDraining;
+            ctx.session
+                .governance()
+                .release_resource_locks_for_slot(&ctx.team_id, &ctx.slot_id);
+            ctx.session.release_worker_place(&ctx.slot_id);
+            return if guardrail_pause_reason.is_some() {
+                ExecuteResult::WaitForSignal
+            } else {
+                ExecuteResult::ContinueDraining
+            };
         }
     };
 
@@ -382,42 +417,82 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     }
 
     finalize_scheduler_turn(ctx).await;
-    ExecuteResult::ContinueDraining
+
+    // Release worker concurrency / resource locks and notify waiting slots.
+    ctx.session
+        .governance()
+        .release_resource_locks_for_slot(&ctx.team_id, &ctx.slot_id);
+    // Untasked write grants and the per-turn record of cross-owner changes end with the turn.
+    ctx.session.governance().finish_slot_turn(&ctx.team_id, &ctx.slot_id);
+    ctx.session.release_worker_place(&ctx.slot_id);
+
+    // Check consecutive polling-only turns for Deacon idle-polling watchdog.
+    if let Some(poll_count) = ctx
+        .session
+        .governance()
+        .complete_turn_poll_check(&ctx.team_id, &ctx.slot_id)
+    {
+        let dedup_key = format!("idle_polling:{}:{}", ctx.slot_id, poll_count);
+        if ctx.session.watchdog().claim_once(&dedup_key) {
+            let alert = crate::watchdog::build_idle_polling_alert(&ctx.team_id, &ctx.slot_id, poll_count, false);
+            ctx.session.team_event_emitter().broadcast_watchdog_alert(alert);
+        }
+    }
+
+    // Advance engine-level onboarding barrier when a waiting expert finishes its turn.
+    if let Some(barrier) = ctx
+        .session
+        .governance()
+        .mark_onboarding_slot_completed(&ctx.team_id, &ctx.slot_id)
+        && barrier.status == aionui_api_types::TeamOnboardingBarrierStatus::Ready
+    {
+        ctx.session.event_loops().notify(&barrier.lead_slot_id);
+    }
+
+    if guardrail_pause_reason.is_some() {
+        ExecuteResult::WaitForSignal
+    } else {
+        ExecuteResult::ContinueDraining
+    }
 }
 
 async fn finalize_scheduler_turn(ctx: &AgentLoopContext) {
-    // Hold the shared lead-routing guard across BOTH the idle transition and
-    // the settle enqueue below, so the lead selected for the settle signal
-    // cannot be swapped out from under us between the two.
-    let _routing = ctx.scheduler.lead_routing_read().await;
-    // A message to the lead that is still queued stands in for the idle row.
-    ctx.session.fold_idle_into_waiting_mail(&ctx.slot_id).await;
-    match ctx.scheduler.finalize_turn_locked(&ctx.slot_id).await {
-        Ok(Some(wake_target)) if wake_target != ctx.slot_id => {
-            if let Err(error) = ctx
-                .session
-                .enqueue_leader_settle_signal(&wake_target, WorkSource::IdleNotification)
-                .await
-            {
-                warn!(
-                    team_id = %ctx.team_id,
-                    slot_id = %ctx.slot_id,
-                    wake_target,
-                    error = %error,
-                    "leader settle signal enqueue failed"
-                );
+    {
+        // Hold the shared lead-routing guard across BOTH the idle transition and
+        // the settle enqueue below, so the lead selected for the settle signal
+        // cannot be swapped out from under us between the two.
+        let _routing = ctx.scheduler.lead_routing_read().await;
+        // A message to the lead that is still queued stands in for the idle row.
+        ctx.session.fold_idle_into_waiting_mail(&ctx.slot_id).await;
+        match ctx.scheduler.finalize_turn_locked(&ctx.slot_id).await {
+            Ok(Some(wake_target)) if wake_target != ctx.slot_id => {
+                if let Err(error) = ctx
+                    .session
+                    .enqueue_leader_settle_signal(&wake_target, WorkSource::IdleNotification)
+                    .await
+                {
+                    warn!(
+                        team_id = %ctx.team_id,
+                        slot_id = %ctx.slot_id,
+                        wake_target,
+                        error = %error,
+                        "leader settle signal enqueue failed"
+                    );
+                }
             }
+            Ok(_) => {}
+            Err(error) => warn!(
+                team_id = %ctx.team_id,
+                slot_id = %ctx.slot_id,
+                error = %error,
+                "scheduler turn finalization failed"
+            ),
         }
-        Ok(_) => {}
-        Err(error) => warn!(
-            team_id = %ctx.team_id,
-            slot_id = %ctx.slot_id,
-            error = %error,
-            "scheduler turn finalization failed"
-        ),
+        // Recipients of this turn's messages were held until now.
+        ctx.session.release_deferred_wakes(&ctx.slot_id);
     }
-    // Recipients of this turn's messages were held until now.
-    ctx.session.release_deferred_wakes(&ctx.slot_id);
+    // After the routing guard is released: the reminder takes it again to reach the lead.
+    ctx.session.remind_lead_of_unplanned_requirements(&ctx.slot_id).await;
 }
 
 async fn finalize_failed_delivery(ctx: &AgentLoopContext, batch: &WorkBatch, failure: &BatchFailureResult) {

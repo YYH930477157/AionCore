@@ -11,11 +11,13 @@ use axum::routing::{get, post, put};
 use aionui_ai_agent::ActiveLeaseRegistry;
 use aionui_api_types::{
     AddAgentRequest, ApiResponse, CancelTeamChildTurnRequest, CancelTeamRunRequest, CreateTeamBody,
-    GetConfigOptionsResponse, InterruptTeamAgentRequest, PauseTeamSlotRequest, RenameAgentRequest, RenameTeamRequest,
-    SendAgentMessageRequest, SendTeamMessageRequest, SetConfigOptionRequest, SetConfigOptionResponse, SetModeRequest,
-    SetModelRequest, SetTeamLeadRequest, TeamActivityPageResponse, TeamAgentResponse, TeamContextResetAvailability,
-    TeamContextResetResponse, TeamInterruptAgentResponse, TeamListResponse, TeamMailboxMessageResponse, TeamResponse,
-    TeamRunAckResponse, TeamRunStateResponse, TeamTaskResponse, TeamUserQuestionResponse, TeamWithdrawMessageResponse,
+    GetConfigOptionsResponse, GrantSharedWriteRequest, InterruptTeamAgentRequest, PauseTeamSlotRequest,
+    ReleaseOnboardingBarrierRequest, RenameAgentRequest, RenameTeamRequest, SendAgentMessageRequest,
+    SendTeamMessageRequest, SetConfigOptionRequest, SetConfigOptionResponse, SetModeRequest, SetModelRequest,
+    SetTeamLeadRequest, TeamActivityPageResponse, TeamAgentResponse, TeamBatchState, TeamContextResetAvailability,
+    TeamContextResetResponse, TeamGuardrails, TeamInterruptAgentResponse, TeamListResponse, TeamMailboxMessageResponse,
+    TeamRequirementReviewRequest, TeamResponse, TeamRunAckResponse, TeamRunStateResponse, TeamTaskResponse,
+    TeamUserQuestionResponse, TeamWithdrawMessageResponse,
 };
 use aionui_auth::CurrentUser;
 use aionui_common::ApiError;
@@ -247,6 +249,14 @@ pub fn team_routes(state: TeamRouterState) -> Router {
         .route("/api/teams/{id}/session", post(ensure_session).delete(stop_session))
         .route("/api/teams/{id}/active-lease", post(active_lease))
         .route("/api/teams/{id}/session-mode", post(set_session_mode))
+        .route("/api/teams/{id}/guardrails", axum::routing::patch(update_guardrails))
+        .route(
+            "/api/teams/{id}/agents/{slot_id}/write-grants",
+            post(grant_shared_write),
+        )
+        .route("/api/teams/{id}/batches", get(list_batches))
+        .route("/api/teams/{id}/requirements/{key}/review", post(review_requirement))
+        .route("/api/teams/{id}/onboarding/release", post(release_onboarding_barrier))
         .with_state(state)
 }
 
@@ -426,6 +436,12 @@ struct AgentPathParams {
 struct QuestionPathParams {
     id: String,
     question_id: String,
+}
+
+#[derive(serde::Deserialize)]
+struct RequirementPathParams {
+    id: String,
+    key: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -751,6 +767,68 @@ async fn stop_session(
     Path(id): Path<String>,
 ) -> Result<Json<ApiResponse<()>>, ApiError> {
     state.service.stop_session(&user.id, &id).await?;
+    Ok(Json(ApiResponse::success()))
+}
+
+async fn update_guardrails(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    body: Result<Json<TeamGuardrails>, JsonRejection>,
+) -> Result<Json<ApiResponse<TeamGuardrails>>, ApiError> {
+    let Json(guardrails) = body.map_err(ApiError::from)?;
+    let updated = state.service.update_guardrails(&user.id, &id, guardrails).await?;
+    Ok(Json(ApiResponse::ok(updated)))
+}
+
+async fn grant_shared_write(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path((id, slot_id)): Path<(String, String)>,
+    body: Result<Json<GrantSharedWriteRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<()>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    state.service.grant_shared_write(&user.id, &id, &slot_id, req).await?;
+    Ok(Json(ApiResponse::success()))
+}
+
+async fn list_batches(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<Vec<TeamBatchState>>>, ApiError> {
+    let batches = state.service.list_batches(&user.id, &id).await?;
+    Ok(Json(ApiResponse::ok(batches)))
+}
+
+/// The user's review of a finished requirement: accept it, accept it although the check did not
+/// pass, or send it back for changes (the lead gets the note).
+async fn review_requirement(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(params): Path<RequirementPathParams>,
+    body: Result<Json<TeamRequirementReviewRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<()>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    state
+        .service
+        .review_requirement(&user.id, &params.id, &params.key, req)
+        .await?;
+    Ok(Json(ApiResponse::success()))
+}
+
+async fn release_onboarding_barrier(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<ApiResponse<()>>, ApiError> {
+    let req: ReleaseOnboardingBarrierRequest = if body.is_empty() {
+        ReleaseOnboardingBarrierRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|err| ApiError::BadRequest(format!("Invalid JSON body: {err}")))?
+    };
+    state.service.release_onboarding_barrier(&user.id, &id, req).await?;
     Ok(Json(ApiResponse::success()))
 }
 

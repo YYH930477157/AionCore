@@ -18,6 +18,7 @@ use tracing::{info, warn};
 use crate::error::TeamError;
 use crate::event_loop::EventLoopRegistry;
 use crate::events::{TEAM_CHILD_TURN_CANCELLED_EVENT, TeamEventEmitter};
+use crate::governance::TeamGovernanceRegistry;
 use crate::mailbox::{LeadMailHandoff, Mailbox};
 use crate::mcp::{TeamMcpServer, TeamMcpStdioConfig};
 use crate::member_runtime::{
@@ -27,6 +28,7 @@ use crate::member_runtime::{
 use crate::message_projection::{
     TeamMessageProjection, TeamProjectionMessageStore, TeamProjectionRequest, TeamProjectionSource, teammate_dedupe_key,
 };
+use crate::orchestration::TeamTaskOrchestrationMeta;
 use crate::ports::{
     AgentTurnCancellationPort, AgentTurnExecutionPort, NativeSlashCommandPort, NoopNativeSlashCommandPort,
     SlashCommandRecognition,
@@ -38,7 +40,8 @@ use crate::scheduler::{TeammateManager, normalize_name};
 use crate::service::TeamSessionService;
 use crate::task_board::TaskBoard;
 use crate::team_run::{TeamRunManager, target_role_for};
-use crate::types::{MailboxMessage, MailboxMessageType, Team, TeamAgent, TeammateRole, TeammateStatus};
+use crate::types::{MailboxMessage, MailboxMessageType, TaskStatus, Team, TeamAgent, TeammateRole, TeammateStatus};
+use crate::watchdog::DeaconWatchdogState;
 use crate::work_coordinator::{
     BusySlot, CausalBinding, CommitResult, EnqueueCommit, EnqueueDisposition, EnqueueLease, EnqueueRequest,
     MAX_MESSAGE_DELIVERY_FAILURES, ObserveMessagesResult, ReconcileDecision, RuntimeConstraint, SlotWorkCoordinator,
@@ -147,10 +150,23 @@ pub struct TeamSession {
     /// Per lead slot: teammates that ended their turns while their messages to
     /// the lead were still queued. The next wake names them (see `finished_turns`).
     finished_notes: Mutex<HashMap<String, Vec<String>>>,
+    /// Per requirement key: the task count when the lead was last reminded that the confirmed
+    /// requirement has no implementation task (see `requirement_notices`).
+    requirement_reminders: Mutex<HashMap<String, usize>>,
     /// Recipient wakes held back until the sending teammate's turn ends (see `turn_wake`).
     deferred_wakes: Arc<turn_wake::DeferredWakes>,
     /// Questions members asked the user that wait for an answer (see `questions`).
     questions: Mutex<questions::PendingQuestions>,
+    /// Shared governance registry (write scope, FinOps counters, resource locks, onboarding barrier).
+    governance: Arc<TeamGovernanceRegistry>,
+    /// Per-session Deacon watchdog deduplication tracker.
+    watchdog: Arc<DeaconWatchdogState>,
+    /// Notifier woken when a worker finishes a turn or releases an exclusive resource lock.
+    concurrency_notify: Arc<tokio::sync::Notify>,
+    /// Members holding one of the `max_concurrent_workers` places (see `worker_places`).
+    worker_places: worker_places::WorkerPlaces,
+    /// DB repository reference used by background watchdog checks.
+    repo: Arc<dyn ITeamRepository>,
 }
 
 impl TeamSession {
@@ -204,10 +220,31 @@ impl TeamSession {
             user_id.clone(),
             broadcaster.clone(),
         ));
+        let governance = service
+            .upgrade()
+            .map(|svc| svc.governance().clone())
+            .unwrap_or_else(|| Arc::new(TeamGovernanceRegistry::new()));
+        governance.sync_team(
+            &team.id,
+            &user_id,
+            &team.workspace,
+            team.guardrails.clone(),
+            &team.agents,
+            Some(broadcaster.clone()),
+        );
         let mailbox = Arc::new(Mailbox::new_for_user(repo.clone(), user_id.clone()).with_events(emitter.clone()));
-        let task_board = Arc::new(TaskBoard::new_for_user(repo, user_id.clone()).with_events(emitter.clone()));
+        let task_board = Arc::new(
+            TaskBoard::new_for_user(repo.clone(), user_id.clone())
+                .with_events(emitter.clone())
+                .with_governance(governance.clone()),
+        );
+        // Without the open tasks the write guard limits no one for lacking a task.
+        if let Err(error) = task_board.seed_governance(&team.id).await {
+            warn!(team_id = %team.id, %error, "could not load tasks for the write guard");
+        }
         let member_runtimes = Arc::new(MemberRuntimeRegistry::new(generate_id()));
-        let team_run_manager = Arc::new(TeamRunManager::new(team.id.clone(), emitter.clone()));
+        let team_run_manager =
+            Arc::new(TeamRunManager::new(team.id.clone(), emitter.clone()).with_governance(governance.clone()));
         let work_coordinator = Arc::new(SlotWorkCoordinator::new(
             team.id.clone(),
             member_runtimes.generation().to_owned(),
@@ -265,9 +302,111 @@ impl TeamSession {
             recovery_scan_completed: AtomicBool::new(false),
             withdrawn_notes: Mutex::new(HashMap::new()),
             finished_notes: Mutex::new(HashMap::new()),
+            requirement_reminders: Mutex::new(HashMap::new()),
             deferred_wakes: Arc::default(),
             questions: Mutex::new(HashMap::new()),
+            governance,
+            watchdog: Arc::new(DeaconWatchdogState::new()),
+            concurrency_notify: Arc::new(tokio::sync::Notify::new()),
+            worker_places: worker_places::WorkerPlaces::default(),
+            repo,
         })
+    }
+
+    pub fn governance(&self) -> &Arc<TeamGovernanceRegistry> {
+        &self.governance
+    }
+
+    pub fn watchdog(&self) -> &Arc<DeaconWatchdogState> {
+        &self.watchdog
+    }
+
+    pub fn repo(&self) -> &Arc<dyn ITeamRepository> {
+        &self.repo
+    }
+
+    pub fn notify_slot_capacity_released(&self) {
+        self.concurrency_notify.notify_waiters();
+    }
+
+    /// Gives back `slot_id`'s working place when its turn ends (or never got going) and wakes
+    /// the members waiting at the gate.
+    pub fn release_worker_place(&self, slot_id: &str) {
+        self.worker_places.give_back(slot_id);
+        self.concurrency_notify.notify_waiters();
+    }
+
+    /// Waits for one of the `max_concurrent_workers` places and any exclusive `resource_locks`
+    /// declared on `slot_id`'s actionable tasks before launching a worker turn. The place is
+    /// taken here, before the turn starts, and given back by [`Self::release_worker_place`].
+    pub async fn wait_for_worker_slot_gate(&self, slot_id: &str, role: TeammateRole) {
+        if role == TeammateRole::Lead {
+            return;
+        }
+        loop {
+            if self.member_runtimes.is_session_stopped() {
+                return;
+            }
+            let max_workers = self
+                .governance
+                .guardrails_for(&self.team.id)
+                .max_concurrent_workers
+                .filter(|&v| v > 0);
+            let concurrency_blocked = !self.worker_places.try_take(slot_id, max_workers);
+
+            let locks_to_acquire: Vec<(Option<String>, Vec<String>)> =
+                match self.task_board.list_tasks(&self.team.id).await {
+                    Ok(tasks) => tasks
+                        .into_iter()
+                        .filter(|t| {
+                            t.owner.as_deref() == Some(slot_id)
+                                && matches!(t.status, TaskStatus::Pending | TaskStatus::InProgress)
+                                && t.blocked_by.is_empty()
+                        })
+                        .filter_map(|t| {
+                            let meta = TeamTaskOrchestrationMeta::from_metadata(t.metadata.as_ref());
+                            (!meta.resource_locks.is_empty()).then_some((Some(t.id), meta.resource_locks))
+                        })
+                        .collect(),
+                    Err(_) => Vec::new(),
+                };
+
+            let mut locks_blocked = false;
+            if !concurrency_blocked {
+                for (task_id, locks) in &locks_to_acquire {
+                    if self
+                        .governance
+                        .try_acquire_resource_locks(&self.team.id, slot_id, task_id.clone(), locks)
+                        .is_err()
+                    {
+                        locks_blocked = true;
+                        break;
+                    }
+                }
+            }
+
+            if !concurrency_blocked && !locks_blocked {
+                return;
+            }
+            if locks_blocked {
+                // Wait for the lock without holding a working place or part of the locks.
+                self.governance.release_resource_locks_for_slot(&self.team.id, slot_id);
+                self.release_worker_place(slot_id);
+            }
+
+            let notified = self.concurrency_notify.notified();
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), notified).await;
+        }
+    }
+
+    /// Best-effort pause helper invoked by backend guardrails and Deacon watchdog.
+    pub async fn pause_slot_for_guardrail(&self, slot_id: &str, reason: &str) -> bool {
+        let Some(run_id) = self.team_run_manager.current_active_run_id() else {
+            return false;
+        };
+        self.pause_slot_work(&run_id, slot_id, Some(reason.to_owned()))
+            .await
+            .is_ok()
     }
 
     /// Inject the composition-layer slash-command recognizer. Called once right
@@ -974,8 +1113,42 @@ impl TeamSession {
         }
         Ok(AgentMessageQueueResult {
             team_run_id: commit.team_run_id,
-            target: TeamRunManager::slot_payload(&commit.slot),
+            target: self.team_run_manager.enriched_slot_payload(&commit.slot),
         })
+    }
+
+    /// Enqueues and wakes `to_slot_id` for a mailbox message already persisted
+    /// atomically (for example by `team_submit_handoff`).
+    pub(crate) async fn wake_recipient_for_existing_mailbox_message(
+        &self,
+        from_slot_id: &str,
+        to_slot_id: &str,
+        message_id: &str,
+    ) -> Result<(), TeamError> {
+        let to_agent = self.scheduler.get_agent(to_slot_id).await?;
+        let from_agent = self.scheduler.get_agent(from_slot_id).await?;
+        let sender_is_teammate = from_agent.role != TeammateRole::Lead;
+        self.ensure_member_runtime_lazy(to_slot_id, true).await?;
+        self.publish_runtime_constraint(to_slot_id).await?;
+        let lease = self.work_coordinator.acquire_enqueue(EnqueueRequest {
+            slot_id: to_slot_id.to_owned(),
+            role: target_role_for(to_agent.role),
+            source: WorkSource::McpSendMessage,
+            binding: CausalBinding::InheritRunningBatch {
+                caller_slot_id: from_slot_id.to_owned(),
+            },
+        })?;
+        let _commit = self.commit_persisted_enqueue(&lease, message_id.to_owned()).await?;
+        if to_agent.role == TeammateRole::Lead && from_slot_id != to_slot_id {
+            self.scheduler.note_lead_report(from_slot_id);
+        }
+        let wake_deferred = sender_is_teammate
+            && from_slot_id != to_slot_id
+            && self.defer_wake_until_sender_turn_ends(from_slot_id, to_slot_id);
+        if !wake_deferred {
+            self.event_loops.notify(to_slot_id);
+        }
+        Ok(())
     }
 
     pub(crate) async fn shutdown_agent(
@@ -2745,8 +2918,11 @@ async fn cleanup_stale_attach(
 
 mod finished_turns;
 mod questions;
+pub(crate) use questions::{AskReply, reply_result};
+mod requirement_notices;
 mod turn_wake;
 mod withdraw;
+mod worker_places;
 
 #[cfg(test)]
 mod tests {
@@ -3053,6 +3229,7 @@ mod tests {
                     status: None,
                     conversation_type: None,
                     cli_path: None,
+                    write_policy: None,
                 },
                 TeamAgent {
                     slot_id: "worker-1".into(),
@@ -3065,11 +3242,13 @@ mod tests {
                     status: None,
                     conversation_type: None,
                     cli_path: None,
+                    write_policy: None,
                 },
             ],
             lead_agent_id: Some("lead-1".into()),
             created_at: 1000,
             updated_at: 1000,
+            guardrails: None,
         }
     }
 
@@ -3123,6 +3302,57 @@ mod tests {
             turn_port: session.turn_port().clone(),
             registry: session.event_loops().clone(),
         }
+    }
+
+    #[tokio::test]
+    async fn worker_gate_counts_members_that_passed_but_have_not_started_a_turn() {
+        use std::time::Duration;
+        let session = start_session_arc().await;
+        session.governance().update_guardrails(
+            session.team_id(),
+            aionui_api_types::TeamGuardrails {
+                max_concurrent_workers: Some(1),
+                ..Default::default()
+            },
+        );
+
+        // worker-1 passes the gate; its turn has not started yet.
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            session.wait_for_worker_slot_gate("worker-1", TeammateRole::Teammate),
+        )
+        .await
+        .expect("the first member passes");
+
+        // A second member woken by the same dispatch waits, although no turn has started.
+        let waiting = {
+            let session = session.clone();
+            tokio::spawn(async move {
+                session
+                    .wait_for_worker_slot_gate("worker-2", TeammateRole::Teammate)
+                    .await;
+            })
+        };
+        // Longer than the gate's 500 ms re-check.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!waiting.is_finished(), "the second member must wait for a place");
+
+        // The lead is never gated.
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            session.wait_for_worker_slot_gate("lead-1", TeammateRole::Lead),
+        )
+        .await
+        .expect("the lead passes");
+
+        // worker-1's turn ends: its place goes to the waiting member.
+        session.release_worker_place("worker-1");
+        tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("the waiting member passes once the place is given back")
+            .unwrap();
+        assert_eq!(session.worker_places.holders(), vec!["worker-2"]);
+        session.stop();
     }
 
     #[tokio::test]
@@ -3279,6 +3509,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            write_policy: None,
         };
         session.add_agent(&new_agent).await;
 
@@ -5201,6 +5432,7 @@ mod tests {
                 status: None,
                 conversation_type: None,
                 cli_path: None,
+                write_policy: None,
             })
             .await;
         register_test_event_loop(&session, "verifier-1");
@@ -5504,6 +5736,7 @@ mod tests {
                 status: None,
                 conversation_type: None,
                 cli_path: None,
+                write_policy: None,
             })
             .await;
 

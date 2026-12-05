@@ -87,6 +87,10 @@ pub struct AppServices {
     runtime_base_url: String,
     /// Shared with the Antigravity hook endpoint so it can authenticate callbacks.
     pub(crate) antigravity_hook_tokens: Arc<aionui_ai_agent::antigravity_hook::HookTokenRegistry>,
+    /// Shared per-team write-scope, FinOps guardrail, resource-lock, and onboarding
+    /// barrier registry wired into both `AgentFactoryDeps` (`PreToolGuard`) and
+    /// `TeamSessionService`.
+    pub team_governance: Arc<aionui_team::TeamGovernanceRegistry>,
 }
 
 /// ELECTRON-3T0 decision: must startup be refused because a fresh signing
@@ -358,6 +362,7 @@ impl AppServices {
             machine_id,
         ));
 
+        let team_governance = Arc::new(aionui_team::TeamGovernanceRegistry::new());
         let factory = build_agent_factory(AgentFactoryDeps {
             skill_manager: AcpSkillManager::new_with_repo(skill_paths.clone(), skill_repo.clone()),
             provider_repo,
@@ -375,6 +380,7 @@ impl AppServices {
             // back here to raise the user's permission card.
             antigravity_hook_base_url: Some(runtime_base_url.clone()),
             antigravity_hook_tokens: antigravity_hook_tokens.clone(),
+            tool_guard: Some(team_governance.clone()),
         });
 
         // Agent factory is now wired. Future extension/custom agents
@@ -428,6 +434,7 @@ impl AppServices {
             database,
             jwt_service: Arc::new(JwtService::new(secret.clone())),
             antigravity_hook_tokens,
+            team_governance,
             user_repo,
             cookie_config: Arc::new(CookieConfig::from_env()),
             qr_token_store: Arc::new(QrTokenStore::new()),

@@ -1059,6 +1059,7 @@ mod tests {
                     backend: None,
                     model: "gpt-5-mini".into(),
                     assistant_id: Some("word-creator".into()),
+                    write_policy: None,
                 },
             )
             .await

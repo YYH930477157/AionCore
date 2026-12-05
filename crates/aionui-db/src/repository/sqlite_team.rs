@@ -2,7 +2,9 @@ use aionui_common::now_ms;
 use sqlx::SqlitePool;
 
 use crate::error::DbError;
-use crate::models::{MailboxMessageRow, TeamRow, TeamTaskRow};
+use crate::models::{
+    MailboxMessageRow, TeamBatchRow, TeamRequirementConfirmationRow, TeamRequirementRow, TeamRow, TeamTaskRow,
+};
 use crate::repository::team::{ActivityCursor, ITeamRepository, PageDirection, UpdateTaskParams, UpdateTeamParams};
 
 /// SQLite-backed implementation of [`ITeamRepository`].
@@ -23,8 +25,8 @@ impl ITeamRepository for SqliteTeamRepository {
 
     async fn create_team(&self, row: &TeamRow) -> Result<(), DbError> {
         sqlx::query(
-            "INSERT INTO teams (id, user_id, name, workspace, workspace_mode, agents, lead_agent_id, session_mode, agents_version, created_at, updated_at, project_id, folder_id) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO teams (id, user_id, name, workspace, workspace_mode, agents, lead_agent_id, session_mode, agents_version, created_at, updated_at, project_id, folder_id, guardrails_json) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&row.id)
         .bind(&row.user_id)
@@ -39,6 +41,7 @@ impl ITeamRepository for SqliteTeamRepository {
         .bind(row.updated_at)
         .bind(&row.project_id)
         .bind(&row.folder_id)
+        .bind(&row.guardrails_json)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -103,6 +106,9 @@ impl ITeamRepository for SqliteTeamRepository {
         if params.folder_id.is_some() {
             set_clauses.push("folder_id = ?");
         }
+        if params.guardrails_json.is_some() {
+            set_clauses.push("guardrails_json = ?");
+        }
 
         if set_clauses.is_empty() {
             return Ok(());
@@ -135,6 +141,9 @@ impl ITeamRepository for SqliteTeamRepository {
         }
         if let Some(ref folder_id) = params.folder_id {
             query = query.bind(folder_id);
+        }
+        if let Some(ref guardrails_json) = params.guardrails_json {
+            query = query.bind(guardrails_json);
         }
         query = query.bind(now_ms());
         query = query.bind(user_id);
@@ -809,6 +818,294 @@ impl ITeamRepository for SqliteTeamRepository {
             "DELETE FROM team_tasks \
              WHERE team_id = ? \
                AND EXISTS (SELECT 1 FROM teams t WHERE t.id = team_tasks.team_id AND t.user_id = ?)",
+        )
+        .bind(team_id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn submit_task_handoff(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        task_id: &str,
+        status: &str,
+        metadata_json: &str,
+        handoff_message: Option<&MailboxMessageRow>,
+    ) -> Result<Vec<String>, DbError> {
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+
+        let result: Result<Vec<String>, DbError> = async {
+            let existing = sqlx::query_as::<_, TeamTaskRow>(
+                "SELECT * FROM team_tasks \
+                 WHERE team_id = ? AND id = ? \
+                   AND EXISTS (SELECT 1 FROM teams t WHERE t.id = team_tasks.team_id AND t.user_id = ?)",
+            )
+            .bind(team_id)
+            .bind(task_id)
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(|| DbError::NotFound(format!("task {task_id}")))?;
+
+            let ts = now_ms();
+            sqlx::query(
+                "UPDATE team_tasks SET status = ?, metadata = ?, updated_at = ? \
+                 WHERE team_id = ? AND id = ? \
+                   AND EXISTS (SELECT 1 FROM teams t WHERE t.id = team_tasks.team_id AND t.user_id = ?)",
+            )
+            .bind(status)
+            .bind(metadata_json)
+            .bind(ts)
+            .bind(team_id)
+            .bind(task_id)
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await?;
+
+            let mut unblocked = Vec::new();
+            if status == "completed" {
+                let blocks: Vec<String> = serde_json::from_str(&existing.blocks).unwrap_or_default();
+                for downstream_id in blocks {
+                    let Some(downstream) = sqlx::query_as::<_, TeamTaskRow>(
+                        "SELECT * FROM team_tasks \
+                         WHERE team_id = ? AND id = ? \
+                           AND EXISTS (SELECT 1 FROM teams t WHERE t.id = team_tasks.team_id AND t.user_id = ?)",
+                    )
+                    .bind(team_id)
+                    .bind(&downstream_id)
+                    .bind(user_id)
+                    .fetch_optional(&mut *conn)
+                    .await?
+                    else {
+                        continue;
+                    };
+                    let mut blocked_by: Vec<String> = serde_json::from_str(&downstream.blocked_by).unwrap_or_default();
+                    let before = blocked_by.len();
+                    blocked_by.retain(|dep| dep != task_id);
+                    if blocked_by.len() != before {
+                        let new_blocked_by = serde_json::to_string(&blocked_by).unwrap_or_else(|_| "[]".to_owned());
+                        sqlx::query(
+                            "UPDATE team_tasks SET blocked_by = ?, updated_at = ? \
+                             WHERE team_id = ? AND id = ?",
+                        )
+                        .bind(&new_blocked_by)
+                        .bind(ts)
+                        .bind(team_id)
+                        .bind(&downstream_id)
+                        .execute(&mut *conn)
+                        .await?;
+                        unblocked.push(downstream_id);
+                    }
+                }
+            }
+
+            if let Some(msg) = handoff_message {
+                sqlx::query(
+                    "INSERT INTO mailbox (id, team_id, to_agent_id, from_agent_id, type, content, summary, files, read, created_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&msg.id)
+                .bind(&msg.team_id)
+                .bind(&msg.to_agent_id)
+                .bind(&msg.from_agent_id)
+                .bind(&msg.msg_type)
+                .bind(&msg.content)
+                .bind(&msg.summary)
+                .bind(&msg.files)
+                .bind(msg.read)
+                .bind(msg.created_at)
+                .execute(&mut *conn)
+                .await?;
+            }
+
+            Ok(unblocked)
+        }
+        .await;
+
+        match result {
+            Ok(unblocked) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(unblocked)
+            }
+            Err(err) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn upsert_batch(&self, user_id: &str, row: &TeamBatchRow) -> Result<(), DbError> {
+        let owns_team: Option<i64> = sqlx::query_scalar("SELECT 1 FROM teams WHERE id = ? AND user_id = ?")
+            .bind(&row.team_id)
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        if owns_team.is_none() {
+            return Err(DbError::NotFound(format!("team {}", row.team_id)));
+        }
+
+        sqlx::query(
+            "INSERT INTO team_batches (id, team_id, status, max_concurrent_workers, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(id) DO UPDATE SET \
+               status = excluded.status, \
+               max_concurrent_workers = excluded.max_concurrent_workers, \
+               updated_at = excluded.updated_at",
+        )
+        .bind(&row.id)
+        .bind(&row.team_id)
+        .bind(&row.status)
+        .bind(row.max_concurrent_workers)
+        .bind(row.created_at)
+        .bind(row.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_batches_by_team(&self, user_id: &str, team_id: &str) -> Result<Vec<TeamBatchRow>, DbError> {
+        let rows = sqlx::query_as::<_, TeamBatchRow>(
+            "SELECT * FROM team_batches \
+             WHERE team_id = ? \
+               AND EXISTS (SELECT 1 FROM teams t WHERE t.id = team_batches.team_id AND t.user_id = ?) \
+             ORDER BY created_at ASC",
+        )
+        .bind(team_id)
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    async fn upsert_requirement(&self, user_id: &str, row: &TeamRequirementRow) -> Result<(), DbError> {
+        let owns_team: Option<i64> = sqlx::query_scalar("SELECT 1 FROM teams WHERE id = ? AND user_id = ?")
+            .bind(&row.team_id)
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        if owns_team.is_none() {
+            return Err(DbError::NotFound(format!("team {}", row.team_id)));
+        }
+
+        sqlx::query(
+            "INSERT INTO team_requirements (id, batch_id, team_id, req_key, title, stage, owner_slots, rework_cycles, task_ids, handoffs_json, resource_locks_json, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(batch_id, req_key) DO UPDATE SET \
+               title = excluded.title, \
+               stage = excluded.stage, \
+               owner_slots = excluded.owner_slots, \
+               rework_cycles = excluded.rework_cycles, \
+               task_ids = excluded.task_ids, \
+               handoffs_json = excluded.handoffs_json, \
+               resource_locks_json = excluded.resource_locks_json, \
+               updated_at = excluded.updated_at",
+        )
+        .bind(&row.id)
+        .bind(&row.batch_id)
+        .bind(&row.team_id)
+        .bind(&row.req_key)
+        .bind(&row.title)
+        .bind(&row.stage)
+        .bind(&row.owner_slots)
+        .bind(row.rework_cycles)
+        .bind(&row.task_ids)
+        .bind(&row.handoffs_json)
+        .bind(&row.resource_locks_json)
+        .bind(row.created_at)
+        .bind(row.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_requirements_by_batch(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        batch_id: &str,
+    ) -> Result<Vec<TeamRequirementRow>, DbError> {
+        let rows = sqlx::query_as::<_, TeamRequirementRow>(
+            "SELECT * FROM team_requirements \
+             WHERE team_id = ? AND batch_id = ? \
+               AND EXISTS (SELECT 1 FROM teams t WHERE t.id = team_requirements.team_id AND t.user_id = ?) \
+             ORDER BY created_at ASC",
+        )
+        .bind(team_id)
+        .bind(batch_id)
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    async fn delete_batches_by_team(&self, user_id: &str, team_id: &str) -> Result<(), DbError> {
+        sqlx::query(
+            "DELETE FROM team_batches \
+             WHERE team_id = ? \
+               AND EXISTS (SELECT 1 FROM teams t WHERE t.id = team_batches.team_id AND t.user_id = ?)",
+        )
+        .bind(team_id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn upsert_requirement_confirmation(
+        &self,
+        user_id: &str,
+        row: &TeamRequirementConfirmationRow,
+    ) -> Result<(), DbError> {
+        let owns_team: Option<i64> = sqlx::query_scalar("SELECT 1 FROM teams WHERE id = ? AND user_id = ?")
+            .bind(&row.team_id)
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        if owns_team.is_none() {
+            return Err(DbError::NotFound(format!("team {}", row.team_id)));
+        }
+
+        sqlx::query(
+            "INSERT INTO team_requirement_confirmations                (team_id, req_key, rounds, confirmed_at, rework_base, record_json, accepted_at, accepted_waived,                 reopened_at, created_at, updated_at)              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)              ON CONFLICT(team_id, req_key) DO UPDATE SET                rounds = excluded.rounds,                confirmed_at = excluded.confirmed_at,                rework_base = excluded.rework_base,                record_json = excluded.record_json,                accepted_at = excluded.accepted_at,                accepted_waived = excluded.accepted_waived,                reopened_at = excluded.reopened_at,                updated_at = excluded.updated_at",
+        )
+        .bind(&row.team_id)
+        .bind(&row.req_key)
+        .bind(row.rounds)
+        .bind(row.confirmed_at)
+        .bind(row.rework_base)
+        .bind(&row.record_json)
+        .bind(row.accepted_at)
+        .bind(row.accepted_waived)
+        .bind(row.reopened_at)
+        .bind(row.created_at)
+        .bind(row.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_requirement_confirmations(
+        &self,
+        user_id: &str,
+        team_id: &str,
+    ) -> Result<Vec<TeamRequirementConfirmationRow>, DbError> {
+        let rows = sqlx::query_as::<_, TeamRequirementConfirmationRow>(
+            "SELECT * FROM team_requirement_confirmations              WHERE team_id = ?                AND EXISTS (SELECT 1 FROM teams t WHERE t.id = team_requirement_confirmations.team_id AND t.user_id = ?)              ORDER BY created_at ASC, req_key ASC",
+        )
+        .bind(team_id)
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    async fn delete_requirement_confirmations_by_team(&self, user_id: &str, team_id: &str) -> Result<(), DbError> {
+        sqlx::query(
+            "DELETE FROM team_requirement_confirmations              WHERE team_id = ?                AND EXISTS (SELECT 1 FROM teams t WHERE t.id = team_requirement_confirmations.team_id AND t.user_id = ?)",
         )
         .bind(team_id)
         .bind(user_id)

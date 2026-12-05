@@ -590,6 +590,35 @@ mod tests {
             // Two live runs wrote summary counts that did not match the verdict table.
             ("woody-meter-lead", "en-US", "by counting its rows one by one"),
             ("woody-meter-lead", "zh-CN", "要在逐条表格写完后按表格逐行数出来再写"),
+            // A live lead took the answers to its questions as approval of a plan it never showed;
+            // the user confirms the requirement once and accepts the final code.
+            (
+                "woody-meter-lead",
+                "en-US",
+                "Confirm the requirement with the user; this is the only confirmation.",
+            ),
+            ("woody-meter-lead", "zh-CN", "和用户确认需求，这是唯一一次确认。"),
+            ("woody-meter-lead", "en-US", "There is no third round"),
+            ("woody-meter-lead", "zh-CN", "没有第三轮"),
+            ("woody-meter-lead", "en-US", "with `confirm_requirements` set to those numbers"),
+            ("woody-meter-lead", "zh-CN", "`confirm_requirements` 填这些编号"),
+            // A live lead numbered two listed requirements as one R1.
+            ("woody-meter-lead", "en-US", "give each its own number and never merge them"),
+            ("woody-meter-lead", "zh-CN", "不要把几条合成一个编号"),
+            // A live lead put the change into evaluation tasks; the engine now refuses those writes.
+            ("woody-meter-lead", "en-US", "never create an \"evaluate and implement\" evaluation task"),
+            ("woody-meter-lead", "zh-CN", "不要建“评估并实施”这样的评估任务"),
+            ("woody-meter-lead", "en-US", "Every code change goes through a task that carries the requirement number"),
+            ("woody-meter-lead", "zh-CN", "改代码都要通过带需求编号的任务"),
+            // Members read the user's own words; the check reports concerns; the user reviews.
+            ("woody-meter-lead", "en-US", "keep the values in your tasks the same as the user's words"),
+            ("woody-meter-lead", "zh-CN", "任务里的数值要和用户的原话一致"),
+            ("woody-meter-lead", "en-US", "with what the user should know before accepting"),
+            ("woody-meter-lead", "zh-CN", "写进 `concerns`"),
+            ("woody-meter-lead", "en-US", "The user accepts in the overview"),
+            ("woody-meter-lead", "zh-CN", "用户在总览里验收"),
+            ("woody-meter-lead", "en-US", "List first every change with no precedent in the code."),
+            ("woody-meter-lead", "zh-CN", "没有先例的新做法列在最前"),
         ] {
             let rule = reg
                 .rule_bytes(id, locale)
@@ -613,6 +642,13 @@ mod tests {
             "ask the dispatcher which column holds the project's requirement",
             "never use an extract file another agent wrote",
             "Grep for `define <NAME>` across the whole workspace",
+            // Changes follow the closest existing feature and the style of the file they touch.
+            "Find the precedent before you design the change",
+            "In an existing module keep its own naming even where the project's naming rules differ",
+            "**Style & how to extend**",
+            "When you are asked only to evaluate a change, change no file;",
+            "report the evaluation and ask the lead for an implementation task",
+            "those are the user's own words: where the task text disagrees with them, follow the user",
         ] {
             assert!(expert.contains(word), "expert skill says {word}");
         }

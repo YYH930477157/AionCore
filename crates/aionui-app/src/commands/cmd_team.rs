@@ -50,6 +50,7 @@ async fn run_team_inner(args: TeamArgs) -> Result<(), ExitCode> {
         TeamCommand::InterruptAgent => call_tool(vec!["interrupt-agent"]).await,
         TeamCommand::Task(task) => match task.command {
             TeamTaskCommand::Create => call_tool(vec!["task", "create"]).await,
+            TeamTaskCommand::Handoff => call_tool(vec!["task", "handoff"]).await,
             TeamTaskCommand::Update => call_tool(vec!["task", "update"]).await,
             TeamTaskCommand::List => call_tool(vec!["task", "list"]).await,
             TeamTaskCommand::Unknown(path) => Err(unknown_command("team task", path, "unknown team task command")),

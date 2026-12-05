@@ -1,9 +1,14 @@
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use aionui_ai_agent::IWorkerTaskManager;
+use aionui_ai_agent::protocol::events::{
+    AcpToolCallSessionUpdateKind, AgentStreamEvent, ToolCallStatus, ToolGroupStatus,
+};
 use aionui_api_types::{
     AssistantConversationRequest, CreateConversationRequest, GetConfigOptionsResponse, McpRuntimeSnapshot,
-    SetConfigOptionRequest, SetConfigOptionResponse, TeamMcpSelection,
+    SetConfigOptionRequest, SetConfigOptionResponse, TeamGuardrailLevel, TeamGuardrailTriggeredPayload,
+    TeamMcpSelection,
 };
 use aionui_common::AgentType;
 use aionui_conversation::{
@@ -12,12 +17,13 @@ use aionui_conversation::{
 };
 use aionui_db::models::{AgentMetadataRow, MessageRow};
 use aionui_db::{IAgentMetadataRepository, IConversationRepository};
+use aionui_realtime::EventBroadcaster;
 use aionui_team::{
     AgentTurnCancellationPort, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome, AgentTurnRequest,
     AgentTurnStarted, AgentTurnStatus, NativeSlashCommandPort, SlashCatalogSource, SlashCommandRecognition,
     TeamConversationBindingLookup, TeamConversationCreateRequest, TeamConversationCreateResult,
     TeamConversationLookupPort, TeamConversationModelFacts, TeamConversationProvisioningPort, TeamError,
-    TeamMcpSnapshotResolution, TeamProjectionMessageStore,
+    TeamEventEmitter, TeamGovernanceRegistry, TeamMcpSnapshotResolution, TeamProjectionMessageStore,
 };
 use async_trait::async_trait;
 use tracing::{debug, info, warn};
@@ -31,6 +37,8 @@ pub struct TeamConversationAdapters {
     conversation_repo: Arc<dyn IConversationRepository>,
     agent_metadata_repo: Arc<dyn IAgentMetadataRepository>,
     task_manager: Arc<dyn IWorkerTaskManager>,
+    governance: Option<Arc<TeamGovernanceRegistry>>,
+    broadcaster: Option<Arc<dyn EventBroadcaster>>,
 }
 
 impl TeamConversationAdapters {
@@ -45,7 +53,19 @@ impl TeamConversationAdapters {
             conversation_repo,
             agent_metadata_repo,
             task_manager,
+            governance: None,
+            broadcaster: None,
         }
+    }
+
+    pub fn with_governance(
+        mut self,
+        governance: Arc<TeamGovernanceRegistry>,
+        broadcaster: Arc<dyn EventBroadcaster>,
+    ) -> Self {
+        self.governance = Some(governance);
+        self.broadcaster = Some(broadcaster);
+        self
     }
 
     async fn owner_user_id(&self, conversation_id: &str) -> Result<Option<String>, TeamError> {
@@ -59,28 +79,186 @@ impl TeamConversationAdapters {
     }
 }
 
+struct ObserverGuard(Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>);
+
+impl Drop for ObserverGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.0.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct GuardrailObserverCtx {
+    governance: Arc<TeamGovernanceRegistry>,
+    broadcaster: Arc<dyn EventBroadcaster>,
+    conversation_service: ConversationService,
+    task_manager: Arc<dyn IWorkerTaskManager>,
+    team_id: String,
+    user_id: String,
+    slot_id: String,
+    conversation_id: String,
+    active_turn_id: Arc<Mutex<Option<String>>>,
+    handle_slot: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+}
+
+impl GuardrailObserverCtx {
+    fn ensure_spawned(&self) {
+        let Ok(mut guard) = self.handle_slot.lock() else {
+            return;
+        };
+        if guard.is_some() {
+            return;
+        }
+        let Some(task) = self.task_manager.get_task(&self.conversation_id) else {
+            return;
+        };
+        let mut rx = task.subscribe();
+        let ctx = self.clone();
+        *guard = Some(tokio::spawn(async move {
+            let mut seen_calls = HashSet::<String>::new();
+            loop {
+                match rx.recv().await {
+                    Ok(AgentStreamEvent::ToolCall(tc)) => {
+                        if tc.status == ToolCallStatus::Running
+                            && !tc.call_id.is_empty()
+                            && seen_calls.insert(tc.call_id.clone())
+                            && let Some(alert) = ctx.governance.record_tool_step(&ctx.team_id, &ctx.slot_id, &tc.name)
+                        {
+                            ctx.handle_alert(alert).await;
+                        }
+                    }
+                    Ok(AgentStreamEvent::AcpToolCall(acp)) => {
+                        if matches!(acp.update.session_update, AcpToolCallSessionUpdateKind::ToolCall)
+                            && !acp.update.tool_call_id.is_empty()
+                            && seen_calls.insert(acp.update.tool_call_id.clone())
+                        {
+                            let name = acp.update.title.as_deref().unwrap_or("tool");
+                            if let Some(alert) = ctx.governance.record_tool_step(&ctx.team_id, &ctx.slot_id, name) {
+                                ctx.handle_alert(alert).await;
+                            }
+                        }
+                    }
+                    Ok(AgentStreamEvent::ToolGroup(entries)) => {
+                        for entry in entries {
+                            if entry.status == ToolGroupStatus::Executing
+                                && !entry.call_id.is_empty()
+                                && seen_calls.insert(entry.call_id)
+                                && let Some(alert) =
+                                    ctx.governance.record_tool_step(&ctx.team_id, &ctx.slot_id, &entry.name)
+                            {
+                                ctx.handle_alert(alert).await;
+                            }
+                        }
+                    }
+                    Ok(AgentStreamEvent::Usage(usage)) => {
+                        if let Some(alert) = ctx.governance.record_usage(
+                            &ctx.team_id,
+                            &ctx.slot_id,
+                            usage.input_tokens,
+                            usage.output_tokens,
+                        ) {
+                            ctx.handle_alert(alert).await;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }));
+    }
+
+    async fn handle_alert(&self, alert: TeamGuardrailTriggeredPayload) {
+        let tripped = alert.level == TeamGuardrailLevel::Tripped;
+        let emitter = TeamEventEmitter::new(self.team_id.clone(), self.user_id.clone(), self.broadcaster.clone());
+        emitter.broadcast_guardrail_triggered(alert);
+        if !tripped {
+            return;
+        }
+        let mut turn_id = self.active_turn_id.lock().ok().and_then(|g| g.clone());
+        if turn_id.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            turn_id = self.active_turn_id.lock().ok().and_then(|g| g.clone());
+        }
+        if let Some(turn_id) = turn_id
+            && let Err(error) = self
+                .conversation_service
+                .cancel(&self.user_id, &self.conversation_id, &turn_id, &self.task_manager)
+                .await
+        {
+            warn!(
+                team_id = %self.team_id,
+                slot_id = %self.slot_id,
+                conversation_id = %self.conversation_id,
+                error = %error,
+                "guardrail turn cancellation failed"
+            );
+        }
+    }
+}
+
 #[async_trait]
 impl AgentTurnExecutionPort for TeamConversationAdapters {
     async fn run_agent_turn(&self, request: AgentTurnRequest) -> Result<AgentTurnOutcome, AgentTurnExecutionError> {
+        let active_turn_id = Arc::new(Mutex::new(None::<String>));
+        let observer_handle = Arc::new(Mutex::new(None::<tokio::task::JoinHandle<()>>));
+        let _observer_guard = ObserverGuard(observer_handle.clone());
+
+        let observer_ctx = self
+            .governance
+            .as_ref()
+            .zip(self.broadcaster.as_ref())
+            .map(|(governance, broadcaster)| GuardrailObserverCtx {
+                governance: governance.clone(),
+                broadcaster: broadcaster.clone(),
+                conversation_service: self.conversation_service.clone(),
+                task_manager: self.task_manager.clone(),
+                team_id: request.team_id.clone(),
+                user_id: request.user_id.clone(),
+                slot_id: request.slot_id.clone(),
+                conversation_id: request.conversation_id.clone(),
+                active_turn_id: active_turn_id.clone(),
+                handle_slot: observer_handle.clone(),
+            });
+        if let Some(ref ctx) = observer_ctx {
+            ctx.ensure_spawned();
+        }
+
         let team_started = request.on_started.clone();
         let team_run_id = request.team_run_id.clone();
         let slot_id = request.slot_id.clone();
         let role = request.role.clone();
-        let on_started = team_started.map(|callback| {
-            Arc::new(move |started: ConversationAgentTurnStarted| {
-                let callback = callback.clone();
+        let on_started_turn_id = active_turn_id.clone();
+        let on_started_observer = observer_ctx.clone();
+        let on_started = if team_started.is_some() || observer_ctx.is_some() {
+            Some(Arc::new(move |started: ConversationAgentTurnStarted| {
+                let callback = team_started.clone();
                 let team_run_id = team_run_id.clone();
                 let slot_id = slot_id.clone();
                 let role = role.clone();
+                let active_turn_id = on_started_turn_id.clone();
+                let observer = on_started_observer.clone();
                 Box::pin(async move {
-                    callback(AgentTurnStarted {
-                        team_run_id,
-                        slot_id,
-                        role,
-                        conversation_id: started.conversation_id,
-                        turn_id: started.turn_id,
-                    })
-                    .await;
+                    if let Ok(mut guard) = active_turn_id.lock() {
+                        *guard = Some(started.turn_id.clone());
+                    }
+                    if let Some(ctx) = observer {
+                        ctx.ensure_spawned();
+                    }
+                    if let Some(callback) = callback {
+                        callback(AgentTurnStarted {
+                            team_run_id,
+                            slot_id,
+                            role,
+                            conversation_id: started.conversation_id,
+                            turn_id: started.turn_id,
+                        })
+                        .await;
+                    }
                 }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
             })
                 as Arc<
@@ -89,8 +267,10 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
                         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
                         + Send
                         + Sync,
-                >
-        });
+                >)
+        } else {
+            None
+        };
 
         let conversation_id = request.conversation_id.clone();
         let outcome = loop {

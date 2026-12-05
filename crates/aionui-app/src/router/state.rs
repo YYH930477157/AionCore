@@ -959,12 +959,15 @@ pub fn build_team_state(
     let team_repo: Arc<dyn aionui_db::ITeamRepository> = Arc::new(aionui_db::SqliteTeamRepository::new(pool.clone()));
     let conv_service = services.conversation_service.clone();
     let conv_repo: Arc<dyn IConversationRepository> = Arc::new(SqliteConversationRepository::new(pool));
-    let adapters = Arc::new(TeamConversationAdapters::new(
-        conv_service,
-        conv_repo,
-        Arc::new(SqliteAgentMetadataRepository::new(services.database.pool().clone())),
-        services.worker_task_manager.clone(),
-    ));
+    let adapters = Arc::new(
+        TeamConversationAdapters::new(
+            conv_service,
+            conv_repo,
+            Arc::new(SqliteAgentMetadataRepository::new(services.database.pool().clone())),
+            services.worker_task_manager.clone(),
+        )
+        .with_governance(services.team_governance.clone(), services.event_bus.clone()),
+    );
     let conversation_port: Arc<dyn TeamConversationProvisioningPort> = adapters.clone();
     let projection_store: Arc<dyn TeamProjectionMessageStore> = adapters.clone();
     let turn_port: Arc<dyn AgentTurnExecutionPort> = adapters.clone();
@@ -973,7 +976,7 @@ pub fn build_team_state(
     let capability_port: Arc<dyn aionui_team::TeamToolCapabilityPort> = Arc::new(TeamCapabilityResolver::new(
         Arc::new(SqliteAgentMetadataRepository::new(services.database.pool().clone())),
     ));
-    let service = TeamSessionService::new_with_prompt_dump(
+    let service = TeamSessionService::new_with_governance(
         team_repo,
         Arc::new(SqliteAgentMetadataRepository::new(services.database.pool().clone())),
         Arc::new(AssistantServiceTeamCatalog { assistant_service }),
@@ -992,6 +995,7 @@ pub fn build_team_state(
         capability_port,
         backend_binary_path,
         aionui_team::TeamPromptDumpConfig::from_data_dir(&services.data_dir, services.dump_prompts),
+        services.team_governance.clone(),
     );
     spawn_assistant_mcp_binding_watcher(services.event_bus.subscribe(), Arc::clone(&service));
     service.with_project_service(Arc::new(services.project_service.clone()));

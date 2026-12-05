@@ -67,6 +67,7 @@ impl ITeamRepository for MockTeamRepo {
             updated_at: now_ms(),
             project_id: None,
             folder_id: None,
+            guardrails_json: None,
         }))
     }
     async fn update_team(&self, _user_id: &str, _id: &str, _p: &UpdateTeamParams) -> Result<(), DbError> {
@@ -1878,8 +1879,10 @@ pub(crate) mod workspace_harness {
                 model: "claude".into(),
                 assistant_id: None,
                 conversation_id: None,
+                write_policy: None,
             }],
             workspace: None,
+            guardrails: None,
         }
     }
 }

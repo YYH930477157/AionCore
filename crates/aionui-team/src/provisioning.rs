@@ -54,6 +54,7 @@ struct NewAgentProvisioning {
     workspace: Option<String>,
     session_mode: Option<String>,
     member_extras: Option<TeamMemberExtras>,
+    write_policy: Option<aionui_api_types::TeamMemberWritePolicy>,
 }
 
 pub(crate) struct PersistSpawnedAgentRequest {
@@ -349,6 +350,7 @@ impl TeamAgentProvisioner {
             status: None,
             conversation_type: None,
             cli_path: None,
+            write_policy: leader_input.write_policy.clone(),
         });
 
         for (input, role) in inputs
@@ -391,6 +393,7 @@ impl TeamAgentProvisioner {
                 status: None,
                 conversation_type: None,
                 cli_path: None,
+                write_policy: input.write_policy.clone(),
             });
         }
 
@@ -451,6 +454,7 @@ impl TeamAgentProvisioner {
                     workspace: Some(workspace),
                     session_mode: row.session_mode.clone(),
                     member_extras,
+                    write_policy: req.write_policy,
                 },
                 Some(&mcp_selection),
             )
@@ -514,6 +518,7 @@ impl TeamAgentProvisioner {
                     workspace: Some(workspace),
                     session_mode: row.session_mode.clone(),
                     member_extras,
+                    write_policy: None,
                 },
                 Some(&mcp_selection),
             )
@@ -808,6 +813,7 @@ impl TeamAgentProvisioner {
             status: None,
             conversation_type: None,
             cli_path: None,
+            write_policy: input.write_policy,
         })
     }
 
@@ -1649,6 +1655,7 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            write_policy: None,
         }
     }
 
@@ -1923,6 +1930,7 @@ mod tests {
             model: "test-model".into(),
             assistant_id: Some("assistant-1".into()),
             conversation_id: None,
+            write_policy: None,
         }];
 
         let error = match provisioner
