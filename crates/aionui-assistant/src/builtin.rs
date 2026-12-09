@@ -787,6 +787,51 @@ mod tests {
     }
 
     #[test]
+    fn the_documentation_expert_writes_office_files_and_finds_the_requirement_folder() {
+        let reg = BuiltinAssistantRegistry::load_embedded();
+        let expert = reg
+            .get("woody-doc-specialist")
+            .expect("the documentation expert is in the manifest");
+        assert_eq!(expert.agent_ref, "aionrs");
+        assert!(expert.default_enabled);
+        assert!(reg.avatar_asset("woody-doc-specialist").is_some(), "avatar");
+        assert_eq!(expert.name_i18n.get("zh-CN").map(String::as_str), Some("文档专家"));
+        assert_eq!(
+            expert.enabled_skills,
+            ["woody-doc-specialist", "officecli-docx", "officecli-xlsx", "pdf"].map(str::to_owned)
+        );
+        assert_eq!(expert.custom_skill_names, vec!["woody-codebase-memory".to_owned()]);
+        // Not a module expert: Woody loads module briefs for ids shaped `woody-*-expert`.
+        assert!(!expert.id.ends_with("-expert"));
+
+        let skill = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../aionui-app/assets/builtin-skills/woody-doc-specialist/SKILL.md");
+        let text = std::fs::read_to_string(&skill).expect("the documentation expert skill ships");
+        assert!(text.starts_with("---\nname: woody-doc-specialist\n"));
+        let frontmatter_end = text[4..].find("\n---\n").expect("frontmatter closes") + 4;
+        assert!(text[..frontmatter_end].contains("\npreload: true"));
+        for phrase in [
+            "workbench_info",
+            "officecli view \"<file>\" text",
+            "officecli-xlsx",
+            "officecli-docx",
+            "`path:line`",
+            "counted from the results sheet",
+            "Never write into the requirement folder or the code",
+        ] {
+            assert!(text.contains(phrase), "skill says: {phrase}");
+        }
+        for locale in ["en-US", "zh-CN"] {
+            let rule = reg
+                .rule_bytes("woody-doc-specialist", locale)
+                .unwrap_or_else(|| panic!("{locale} rule"));
+            let rule = String::from_utf8(rule).expect("utf-8 rule");
+            assert!(rule.contains("woody-doc-specialist") && rule.contains("workbench_info"), "{locale}");
+            assert!(rule.contains("woody-codebase-memory"), "{locale} loads the codebase skill");
+        }
+    }
+
+    #[test]
     fn embedded_rule_missing_locale_returns_none() {
         let reg = BuiltinAssistantRegistry::load_embedded();
         // The manifest declares rule_file as "rules/{id}.{locale}.md"; a

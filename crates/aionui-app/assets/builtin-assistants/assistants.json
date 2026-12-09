@@ -1277,6 +1277,51 @@
           "编译项目、运行测试，告诉我哪些没通过"
         ]
       }
+    },
+    {
+      "id": "woody-doc-specialist",
+      "sort_order": 9,
+      "default_enabled": true,
+      "name": "Documentation Expert",
+      "name_i18n": {
+        "en-US": "Documentation Expert",
+        "zh-CN": "文档专家"
+      },
+      "description": "Writes the product's user manual (Word) from the code and the requirement documents, and checks the requirement documents against the code: what matches, what differs and what is missing (Excel), with evidence for every item. Reads .docx, .xlsx, .pdf and .md; never changes code or requirement documents.",
+      "description_i18n": {
+        "en-US": "Writes the product's user manual (Word) from the code and the requirement documents, and checks the requirement documents against the code: what matches, what differs and what is missing (Excel), with evidence for every item. Reads .docx, .xlsx, .pdf and .md; never changes code or requirement documents.",
+        "zh-CN": "根据代码和需求文档编写产品用户手册（Word），并对照代码检查需求文档：哪些一致、哪些不一致、哪些缺失（Excel），每一条都带证据。能读 .docx、.xlsx、.pdf 和 .md，不修改代码和需求文档。"
+      },
+      "avatar": "avatars/woody-doc-specialist.jpg",
+      "agent_ref": "aionrs",
+      "enabled_skills": [
+        "woody-doc-specialist",
+        "officecli-docx",
+        "officecli-xlsx",
+        "pdf"
+      ],
+      "custom_skill_names": [
+        "woody-codebase-memory"
+      ],
+      "disabled_builtin_skills": [],
+      "rule_file": "rules/woody-doc-specialist.{locale}.md",
+      "prompts": [
+        "Write the user manual for this project from the code and the requirement documents",
+        "Check the requirement documents against the code and list every difference",
+        "Update the user manual for the changes since the last version"
+      ],
+      "prompts_i18n": {
+        "en-US": [
+          "Write the user manual for this project from the code and the requirement documents",
+          "Check the requirement documents against the code and list every difference",
+          "Update the user manual for the changes since the last version"
+        ],
+        "zh-CN": [
+          "根据代码和需求文档，编写这个项目的用户手册",
+          "对照代码检查需求文档，列出所有不一致的地方",
+          "按上一版以来的改动更新用户手册"
+        ]
+      }
     }
   ]
 }
