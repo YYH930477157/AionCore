@@ -330,6 +330,9 @@ pub struct ConversationService {
     /// `OnConversationTurnCancelled` for why only some branches fire.
     turn_cancelled_hooks: Arc<RwLock<Vec<Arc<dyn OnConversationTurnCancelled>>>>,
     mcp_server_repo: Arc<RwLock<Option<Arc<dyn IMcpServerRepository>>>>,
+    /// Built-in MCP servers, by name, that come with a built-in assistant on top of
+    /// its binding: the in-app browser for the butler and the verifier.
+    assistant_builtin_mcps: Arc<RwLock<HashMap<String, Vec<String>>>>,
     assistant_definition_repo: Arc<RwLock<Option<Arc<dyn IAssistantDefinitionRepository>>>>,
     assistant_state_repo: Arc<RwLock<Option<Arc<dyn IAssistantOverlayRepository>>>>,
     assistant_preference_repo: Arc<RwLock<Option<Arc<dyn IAssistantPreferenceRepository>>>>,
@@ -418,6 +421,7 @@ impl ConversationService {
             delete_hooks: Arc::new(RwLock::new(Vec::new())),
             turn_cancelled_hooks: Arc::new(RwLock::new(Vec::new())),
             mcp_server_repo: Arc::new(RwLock::new(None)),
+            assistant_builtin_mcps: Arc::new(RwLock::new(HashMap::new())),
             assistant_definition_repo: Arc::new(RwLock::new(None)),
             assistant_state_repo: Arc::new(RwLock::new(None)),
             assistant_preference_repo: Arc::new(RwLock::new(None)),
@@ -464,6 +468,53 @@ impl ConversationService {
         if let Ok(mut guard) = self.mcp_server_repo.write() {
             *guard = Some(repo);
         }
+    }
+
+    /// Built-in MCP servers, by name, that each built-in assistant gets on top of
+    /// its binding (the `builtin_mcps` of the assistant manifest).
+    pub fn with_assistant_builtin_mcps(&self, servers: HashMap<String, Vec<String>>) {
+        if let Ok(mut guard) = self.assistant_builtin_mcps.write() {
+            *guard = servers;
+        }
+    }
+
+    /// Add the ids of the assistant's built-in MCP servers to its binding. A server
+    /// the user switched off, or one this install does not have, is left out.
+    async fn with_assistant_builtin_mcp_ids(
+        &self,
+        user_id: &str,
+        assistant_id: &str,
+        mut ids: Vec<String>,
+    ) -> Result<Vec<String>, ConversationError> {
+        let names = self
+            .assistant_builtin_mcps
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(assistant_id).cloned())
+            .unwrap_or_default();
+        if names.is_empty() {
+            return Ok(ids);
+        }
+        let repo = self
+            .mcp_server_repo
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned());
+        let Some(repo) = repo else {
+            return Ok(ids);
+        };
+        let rows = repo
+            .list(user_id)
+            .await
+            .map_err(|e| ConversationError::internal(format!("Failed to list MCP servers: {e}")))?;
+        for name in &names {
+            if let Some(row) = rows.iter().find(|row| row.builtin && row.enabled && &row.name == name)
+                && !ids.contains(&row.id)
+            {
+                ids.push(row.id.clone());
+            }
+        }
+        Ok(ids)
     }
 
     /// Inject the project-bind service (project-bind side branch). When unset,
@@ -1356,6 +1407,7 @@ impl ConversationService {
         }
 
         let is_team_conversation = extra.get("teamId").is_some();
+        let mut binding_from_assistant = false;
         let selected_mcp_server_ids = match extra.as_object_mut() {
             Some(obj) => {
                 if obj.contains_key("selected_mcp_server_ids") {
@@ -1363,6 +1415,7 @@ impl ConversationService {
                 } else if is_team_conversation && obj.contains_key("mcp_server_ids") {
                     Some(take_string_array(obj, &["mcp_server_ids"]))
                 } else {
+                    binding_from_assistant = assistant_snapshot.is_some();
                     assistant_snapshot
                         .as_ref()
                         .map(|snapshot| snapshot.resolved_defaults.mcp_ids.clone())
@@ -1370,6 +1423,28 @@ impl ConversationService {
             }
             None => None,
         };
+        // With no explicit selection (a scheduled task, a channel) the assistant's own
+        // binding applies. Built-in servers in it, such as the in-app browser, run as
+        // session servers, the same way a team member gets them; an explicit selection
+        // from the new-chat page sends those separately.
+        let (selected_mcp_server_ids, assistant_session_mcp_servers, assistant_mcp_statuses) =
+            match selected_mcp_server_ids {
+                Some(ids) if binding_from_assistant => {
+                    let ids = match assistant_id.as_deref() {
+                        Some(id) => self.with_assistant_builtin_mcp_ids(user_id, id, ids).await?,
+                        None => ids,
+                    };
+                    match self.classify_assistant_binding(user_id, ids).await? {
+                        Ok(selection) => (
+                            Some(selection.mcp_server_ids),
+                            selection.session_mcp_servers,
+                            selection.mcp_statuses,
+                        ),
+                        Err(ids) => (Some(ids), Vec::new(), Vec::new()),
+                    }
+                }
+                other => (other, Vec::new(), Vec::new()),
+            };
         let selected_session_mcp_servers = match extra.as_object_mut() {
             Some(obj) => match obj.remove("selected_session_mcp_servers").or_else(|| {
                 (is_team_conversation)
@@ -1396,6 +1471,19 @@ impl ConversationService {
             }
         } else {
             Vec::new()
+        };
+        let mut selected_mcp_statuses = selected_mcp_statuses;
+        selected_mcp_statuses.extend(assistant_mcp_statuses);
+        let selected_session_mcp_servers = if assistant_session_mcp_servers.is_empty() {
+            selected_session_mcp_servers
+        } else {
+            let mut servers = selected_session_mcp_servers.unwrap_or_default();
+            for server in assistant_session_mcp_servers {
+                if !servers.iter().any(|existing| existing.name == server.name) {
+                    servers.push(server);
+                }
+            }
+            Some(servers)
         };
 
         let mcp_snapshot = self
@@ -5641,7 +5729,25 @@ impl ConversationService {
             &definition.default_mcp_ids,
             preference.as_ref().map(|row| row.last_mcp_ids.as_str()),
         )?;
+        let selected_ids = self
+            .with_assistant_builtin_mcp_ids(user_id, assistant_id, selected_ids)
+            .await?;
         self.classify_mcp_selection(user_id, selected_ids).await.map(Some)
+    }
+
+    /// Classify an assistant's binding for a new conversation that made no
+    /// explicit selection. Without an MCP repository the ids come back unchanged
+    /// (`Err`), which keeps the plain id selection.
+    async fn classify_assistant_binding(
+        &self,
+        user_id: &str,
+        ids: Vec<String>,
+    ) -> Result<Result<TeamMcpSelection, Vec<String>>, ConversationError> {
+        let has_repo = self.mcp_server_repo.read().ok().is_some_and(|guard| guard.is_some());
+        if !has_repo || ids.is_empty() {
+            return Ok(Err(ids));
+        }
+        self.classify_mcp_selection(user_id, ids).await.map(Ok)
     }
 
     /// Classify the extra MCP server ids every member of a team gets the same

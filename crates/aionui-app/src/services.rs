@@ -509,6 +509,13 @@ fn build_conversation_service(deps: ConversationServiceDeps<'_>) -> Conversation
     .with_runtime_helper_context(deps.runtime_helper_bin, deps.runtime_base_url)
     .with_runtime_token_service(deps.runtime_token_service);
     service.with_mcp_server_repo(Arc::new(SqliteMcpServerRepository::new(deps.database.pool().clone())));
+    service.with_assistant_builtin_mcps(
+        aionui_assistant::BuiltinAssistantRegistry::load()
+            .all()
+            .filter(|assistant| !assistant.builtin_mcps.is_empty())
+            .map(|assistant| (assistant.id.clone(), assistant.builtin_mcps.clone()))
+            .collect(),
+    );
     service.with_assistant_definition_repo(Arc::new(SqliteAssistantDefinitionRepository::new(
         deps.database.pool().clone(),
     )));

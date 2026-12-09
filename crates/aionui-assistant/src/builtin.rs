@@ -49,6 +49,12 @@ pub struct BuiltinAssistant {
     pub custom_skill_names: Vec<String>,
     #[serde(default)]
     pub disabled_builtin_skills: Vec<String>,
+    /// Built-in MCP servers, by name, that this assistant gets on top of its MCP
+    /// binding wherever it runs: a team member, a scheduled task, a channel.
+    /// Built-in assistants cannot change their MCP defaults, so this is how one
+    /// ships with a tool such as the in-app browser (`aionui-browser`).
+    #[serde(default)]
+    pub builtin_mcps: Vec<String>,
     /// Relative to the asset root; may contain `{locale}`.
     #[serde(default)]
     pub rule_file: Option<String>,
@@ -732,6 +738,50 @@ mod tests {
                 lead.sort_order < expert.sort_order,
                 "the lead is listed before {}",
                 expert.id
+            );
+        }
+    }
+
+    #[test]
+    fn the_butler_and_the_verifier_come_with_the_in_app_browser_and_the_login_skill() {
+        let reg = BuiltinAssistantRegistry::load_embedded();
+        let skill = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../aionui-app/assets/builtin-skills/woody-website-login/SKILL.md");
+        let skill_text = std::fs::read_to_string(&skill).expect("the website login skill ships");
+        assert!(skill_text.starts_with("---\nname: woody-website-login\n"));
+        for tool in ["list_saved_sites", "saved_login_status", "login_with_saved_account"] {
+            assert!(skill_text.contains(tool), "the skill names {tool}");
+        }
+        for id in ["aionui-assistant", "woody-verifier"] {
+            let assistant = reg.get(id).unwrap_or_else(|| panic!("{id} is in the manifest"));
+            assert_eq!(assistant.builtin_mcps, vec!["aionui-browser".to_owned()], "{id}");
+            assert!(
+                assistant.enabled_skills.contains(&"woody-website-login".to_owned()),
+                "{id} loads the login skill"
+            );
+        }
+        let others = reg
+            .all()
+            .filter(|assistant| !assistant.builtin_mcps.is_empty())
+            .map(|assistant| assistant.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(others.len(), 2, "only the butler and the verifier: {others:?}");
+
+        let verifier = reg.get("woody-verifier").expect("verifier");
+        assert_eq!(verifier.agent_ref, "aionrs");
+        assert!(verifier.default_enabled);
+        assert!(reg.avatar_asset("woody-verifier").is_some(), "verifier avatar");
+        assert_eq!(verifier.name_i18n.get("zh-CN").map(String::as_str), Some("验证员"));
+        for locale in ["en-US", "zh-CN"] {
+            let rule = reg
+                .rule_bytes("woody-verifier", locale)
+                .unwrap_or_else(|| panic!("verifier {locale} rule"));
+            let text = String::from_utf8(rule).expect("utf-8 rule");
+            // The team engine reads these two status lines.
+            assert!(text.contains("status: passed") && text.contains("status: changes_requested"));
+            assert!(
+                text.contains("woody-website-login"),
+                "{locale} rule names the login skill"
             );
         }
     }

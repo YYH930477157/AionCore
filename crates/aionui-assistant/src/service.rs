@@ -3807,6 +3807,7 @@ mod tests {
             enabled_skills: Vec::new(),
             custom_skill_names: Vec::new(),
             disabled_builtin_skills: Vec::new(),
+            builtin_mcps: Vec::new(),
             rule_file: None,
             prompts: Vec::new(),
             prompts_i18n: HashMap::new(),

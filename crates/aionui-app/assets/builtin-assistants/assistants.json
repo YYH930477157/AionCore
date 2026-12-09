@@ -887,10 +887,14 @@
       "enabled_skills": [
         "aionui-config",
         "aionui-troubleshooting",
-        "aionui-webui-setup"
+        "aionui-webui-setup",
+        "woody-website-login"
       ],
       "custom_skill_names": [],
       "disabled_builtin_skills": [],
+      "builtin_mcps": [
+        "aionui-browser"
+      ],
       "rule_file": "rules/aionui-assistant.{locale}.md",
       "prompts": [
         "Add a new LLM provider and API key, then set it as the default model",
@@ -1226,6 +1230,51 @@
           "熟悉这个项目的时钟模块，补全功能卡片",
           "通过协议校时以后，哪些模块会受影响？",
           "夏令时是怎么切换的？参数存在哪里？"
+        ]
+      }
+    },
+    {
+      "id": "woody-verifier",
+      "sort_order": 8,
+      "default_enabled": true,
+      "name": "Verifier",
+      "name_i18n": {
+        "en-US": "Verifier",
+        "zh-CN": "验证员"
+      },
+      "description": "Checks work against what was asked, with evidence: a team's change, a fix, or a web page or system in the in-app browser, signing in with the website accounts saved in Woody. Reads, builds, tests and looks; never changes anything.",
+      "description_i18n": {
+        "en-US": "Checks work against what was asked, with evidence: a team's change, a fix, or a web page or system in the in-app browser, signing in with the website accounts saved in Woody. Reads, builds, tests and looks; never changes anything.",
+        "zh-CN": "带证据核对工作是否符合要求：团队的改动、一次修复，或在内置浏览器里打开的网页和系统（用 Woody 保存的网站账户登录）。只阅读、编译、测试和查看，不做任何修改。"
+      },
+      "avatar": "avatars/woody-verifier.jpg",
+      "agent_ref": "aionrs",
+      "enabled_skills": [
+        "woody-website-login"
+      ],
+      "custom_skill_names": [
+        "woody-codebase-memory"
+      ],
+      "disabled_builtin_skills": [],
+      "builtin_mcps": [
+        "aionui-browser"
+      ],
+      "rule_file": "rules/woody-verifier.{locale}.md",
+      "prompts": [
+        "Check the changes in this project against the requirement I describe, with evidence",
+        "Open our test system in the in-app browser and check that the new page shows the right values",
+        "Build the project, run the tests and tell me what failed"
+      ],
+      "prompts_i18n": {
+        "en-US": [
+          "Check the changes in this project against the requirement I describe, with evidence",
+          "Open our test system in the in-app browser and check that the new page shows the right values",
+          "Build the project, run the tests and tell me what failed"
+        ],
+        "zh-CN": [
+          "对照我描述的需求，检查这个项目里的改动，并给出证据",
+          "在内置浏览器里打开测试系统，核对新页面显示的数值对不对",
+          "编译项目、运行测试，告诉我哪些没通过"
         ]
       }
     }

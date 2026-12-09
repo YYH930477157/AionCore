@@ -8769,6 +8769,217 @@ async fn a_team_member_keeps_its_team_mcp_servers_when_its_assistant_binding_is_
 }
 
 #[tokio::test]
+async fn create_without_a_selection_runs_the_assistants_builtin_servers_as_session_servers() {
+    let resolver = Arc::new(FixedSkillResolver { names: vec![] });
+    let dispatcher = Arc::new(StaticAssistantDispatcher {
+        rules: std::collections::HashMap::from([("butler".to_string(), "assistant rule body".to_string())]),
+    });
+    let (svc, _broadcaster, _repo, definition_repo, _state_repo, _preference_repo) =
+        make_service_with_assistant_support(resolver, dispatcher).await;
+    let db = init_database_memory().await.unwrap();
+    seed_test_user(db.pool(), "user-1").await;
+    let mcp_repo = Arc::new(aionui_db::SqliteMcpServerRepository::new(db.pool().clone()));
+    svc.with_mcp_server_repo(mcp_repo.clone());
+    let workspace = ensure_test_workspace_path();
+
+    let mut ids = Vec::new();
+    for (name, builtin) in [("docs", false), ("aionui-browser", true), ("chrome-devtools", true)] {
+        let row = aionui_db::IMcpServerRepository::create(
+            mcp_repo.as_ref(),
+            aionui_db::CreateMcpServerParams {
+                user_id: "user-1",
+                name,
+                description: None,
+                enabled: true,
+                transport_type: "stdio",
+                transport_config: r#"{"command":"node","args":["server.js"]}"#,
+                tools: None,
+                original_json: None,
+                builtin,
+            },
+        )
+        .await
+        .unwrap();
+        ids.push(row.id);
+    }
+    // The butler is bound to the docs server and the in-app browser, not to chrome-devtools.
+    let binding = serde_json::to_string(&[ids[0].as_str(), ids[1].as_str()]).unwrap();
+    definition_repo
+        .upsert(&UpsertAssistantDefinitionParams {
+            id: "asstdef_butler",
+            assistant_id: "butler",
+            source: "builtin",
+            owner_type: "system",
+            source_ref: Some("butler"),
+            name: "Butler",
+            name_i18n: "{}",
+            description: Some("desc"),
+            description_i18n: "{}",
+            avatar_type: "emoji",
+            avatar_value: Some("🤖"),
+            agent_id: "claude",
+            rule_resource_type: "builtin_asset",
+            rule_resource_ref: Some("butler"),
+            recommended_prompts: "[]",
+            recommended_prompts_i18n: "{}",
+            default_model_mode: "auto",
+            default_model_value: None,
+            default_permission_mode: "auto",
+            default_permission_value: None,
+            default_thought_level_mode: "auto",
+            default_thought_level_value: None,
+            default_skills_mode: "auto",
+            default_skill_ids: "[]",
+            custom_skill_names: "[]",
+            default_disabled_builtin_skill_ids: "[]",
+            default_mcps_mode: "fixed",
+            default_mcp_ids: &binding,
+        })
+        .await
+        .unwrap();
+
+    // A scheduled task sends no MCP selection: the binding applies.
+    let scheduled: CreateConversationRequest = serde_json::from_value(json!({
+        "type": "acp",
+        "name": "t",
+        "assistant": { "id": "butler", "locale": "zh-CN" },
+        "extra": { "workspace": workspace, "backend": "claude", "cron_job_id": "cron_1" },
+    }))
+    .unwrap();
+    let resp = svc.create("user-1", scheduled).await.unwrap();
+    assert_eq!(resp.extra["mcp_server_ids"], json!([ids[0].clone()]));
+    let sessions = resp.extra["session_mcp_servers"].as_array().expect("session servers");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["name"], json!("aionui-browser"));
+    assert_eq!(resp.extra["mcp_servers"], json!(["docs", "aionui-browser"]));
+
+    // The new-chat page selects explicitly and sends built-in servers itself.
+    let picked: CreateConversationRequest = serde_json::from_value(json!({
+        "type": "acp",
+        "name": "t",
+        "assistant": { "id": "butler", "locale": "zh-CN" },
+        "extra": { "workspace": workspace, "backend": "claude", "selected_mcp_server_ids": [ids[0].clone()] },
+    }))
+    .unwrap();
+    let resp = svc.create("user-1", picked).await.unwrap();
+    assert_eq!(resp.extra["mcp_server_ids"], json!([ids[0].clone()]));
+    assert!(resp.extra.get("session_mcp_servers").is_none());
+}
+
+#[tokio::test]
+async fn a_builtin_assistant_brings_its_builtin_mcp_servers_to_scheduled_tasks_and_teams() {
+    let resolver = Arc::new(FixedSkillResolver { names: vec![] });
+    let dispatcher = Arc::new(StaticAssistantDispatcher {
+        rules: std::collections::HashMap::from([("verifier".to_string(), "assistant rule body".to_string())]),
+    });
+    let (svc, _broadcaster, _repo, definition_repo, _state_repo, _preference_repo) =
+        make_service_with_assistant_support(resolver, dispatcher).await;
+    let db = init_database_memory().await.unwrap();
+    seed_test_user(db.pool(), "user-1").await;
+    let mcp_repo = Arc::new(aionui_db::SqliteMcpServerRepository::new(db.pool().clone()));
+    svc.with_mcp_server_repo(mcp_repo.clone());
+    svc.with_assistant_builtin_mcps(std::collections::HashMap::from([(
+        "verifier".to_string(),
+        vec!["aionui-browser".to_string(), "not-installed".to_string()],
+    )]));
+    let workspace = ensure_test_workspace_path();
+    let browser = aionui_db::IMcpServerRepository::create(
+        mcp_repo.as_ref(),
+        aionui_db::CreateMcpServerParams {
+            user_id: "user-1",
+            name: "aionui-browser",
+            description: None,
+            enabled: true,
+            transport_type: "stdio",
+            transport_config: r#"{"command":"node","args":["browser.js"]}"#,
+            tools: None,
+            original_json: None,
+            builtin: true,
+        },
+    )
+    .await
+    .unwrap();
+    // A built-in assistant: auto MCP mode, no binding of its own.
+    definition_repo
+        .upsert(&UpsertAssistantDefinitionParams {
+            id: "asstdef_verifier",
+            assistant_id: "verifier",
+            source: "builtin",
+            owner_type: "system",
+            source_ref: Some("verifier"),
+            name: "Verifier",
+            name_i18n: "{}",
+            description: Some("desc"),
+            description_i18n: "{}",
+            avatar_type: "emoji",
+            avatar_value: Some("🤖"),
+            agent_id: "claude",
+            rule_resource_type: "builtin_asset",
+            rule_resource_ref: Some("verifier"),
+            recommended_prompts: "[]",
+            recommended_prompts_i18n: "{}",
+            default_model_mode: "auto",
+            default_model_value: None,
+            default_permission_mode: "auto",
+            default_permission_value: None,
+            default_thought_level_mode: "auto",
+            default_thought_level_value: None,
+            default_skills_mode: "auto",
+            default_skill_ids: "[]",
+            custom_skill_names: "[]",
+            default_disabled_builtin_skill_ids: "[]",
+            default_mcps_mode: "auto",
+            default_mcp_ids: "[]",
+        })
+        .await
+        .unwrap();
+    let scheduled = || -> CreateConversationRequest {
+        serde_json::from_value(json!({
+            "type": "acp",
+            "name": "t",
+            "assistant": { "id": "verifier", "locale": "zh-CN" },
+            "extra": { "workspace": workspace, "backend": "claude", "cron_job_id": "cron_1" },
+        }))
+        .unwrap()
+    };
+
+    let resp = svc.create("user-1", scheduled()).await.unwrap();
+    let sessions = resp.extra["session_mcp_servers"].as_array().expect("session servers");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["name"], json!("aionui-browser"));
+
+    let team = svc
+        .resolve_assistant_mcp_selection("user-1", "verifier")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(team.session_mcp_servers.len(), 1);
+    assert_eq!(team.session_mcp_servers[0].name, "aionui-browser");
+    assert!(team.mcp_server_ids.is_empty());
+
+    // Switched off in the MCP settings, the browser stays off.
+    aionui_db::IMcpServerRepository::update(
+        mcp_repo.as_ref(),
+        "user-1",
+        &browser.id,
+        aionui_db::UpdateMcpServerParams {
+            enabled: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let resp = svc.create("user-1", scheduled()).await.unwrap();
+    assert!(resp.extra.get("session_mcp_servers").is_none());
+    let team = svc
+        .resolve_assistant_mcp_selection("user-1", "verifier")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(team.session_mcp_servers.is_empty());
+}
+
+#[tokio::test]
 async fn create_with_auto_builtin_defaults_without_preferences_keeps_snapshot_values_empty() {
     let resolver = Arc::new(FixedSkillResolver {
         names: vec!["cron".into(), "todo-tracker".into()],
