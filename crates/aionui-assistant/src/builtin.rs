@@ -826,8 +826,14 @@ mod tests {
                 .rule_bytes("woody-doc-specialist", locale)
                 .unwrap_or_else(|| panic!("{locale} rule"));
             let rule = String::from_utf8(rule).expect("utf-8 rule");
-            assert!(rule.contains("woody-doc-specialist") && rule.contains("workbench_info"), "{locale}");
-            assert!(rule.contains("woody-codebase-memory"), "{locale} loads the codebase skill");
+            assert!(
+                rule.contains("woody-doc-specialist") && rule.contains("workbench_info"),
+                "{locale}"
+            );
+            assert!(
+                rule.contains("woody-codebase-memory"),
+                "{locale} loads the codebase skill"
+            );
         }
     }
 
