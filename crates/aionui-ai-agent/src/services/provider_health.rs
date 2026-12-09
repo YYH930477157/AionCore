@@ -18,8 +18,8 @@ use regex::Regex;
 use tracing::{info, warn};
 
 use crate::factory::aionrs::{
-    map_aionrs_provider, resolve_aionrs_url_and_compat_with_mode, resolve_bedrock_config, resolve_context_window,
-    resolve_model_compat_overrides,
+    map_aionrs_provider, opencode_session_header, resolve_aionrs_url_and_compat_with_mode, resolve_bedrock_config,
+    resolve_context_window, resolve_model_compat_overrides,
 };
 use crate::types::AionrsResolvedConfig;
 
@@ -225,6 +225,9 @@ async fn build_probe_engine(config_extra: AionrsResolvedConfig) -> Result<AgentE
     }
     if let Some(path) = config_extra.compat_overrides.api_path {
         config.compat.transport.api_path = Some(path);
+    }
+    if let Some((name, value)) = opencode_session_header(config_extra.base_url.as_deref(), "health-check") {
+        config.compat.transport.extra_headers.insert(name, value);
     }
 
     AgentBootstrap::new(config, workspace, sink)

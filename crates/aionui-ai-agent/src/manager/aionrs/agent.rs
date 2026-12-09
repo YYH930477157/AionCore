@@ -33,6 +33,7 @@ use crate::capability::backend_protocol_sink::BackendProtocolSink;
 use crate::capability::image_input::resolve_image_input_capability;
 use crate::dev_prompt_dump::{AgentFinalInputDump, dump_agent_final_input};
 use crate::error::AgentError;
+use crate::factory::aionrs::opencode_session_header;
 use crate::protocol::events::AgentStreamEvent;
 use crate::protocol::send_error::AgentSendError;
 use crate::types::{AionrsResolvedConfig, SendMessageData};
@@ -266,6 +267,9 @@ impl AionrsAgentManager {
         }
         if let Some(path) = config_extra.compat_overrides.api_path {
             config.compat.transport.api_path = Some(path);
+        }
+        if let Some((name, value)) = opencode_session_header(config_extra.base_url.as_deref(), &conversation_id) {
+            config.compat.transport.extra_headers.insert(name, value);
         }
 
         if !config_extra.extra_mcp_servers.is_empty() {

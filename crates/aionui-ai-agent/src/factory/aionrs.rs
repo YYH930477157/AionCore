@@ -646,6 +646,26 @@ fn is_openai_host(url: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The session header OpenCode's gateway asks for, when `base_url` points at it.
+///
+/// OpenCode Go refuses chat requests that carry no `x-opencode-session`
+/// (`MissingSessionID`); the value only has to stay the same for one
+/// conversation, so it is derived from `session_key`.
+pub(crate) fn opencode_session_header(base_url: Option<&str>, session_key: &str) -> Option<(String, String)> {
+    let lower = base_url?.trim().to_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = host.split(':').next().unwrap_or_default();
+    if host != "opencode.ai" && !host.ends_with(".opencode.ai") {
+        return None;
+    }
+    let key: String = session_key.chars().filter(char::is_ascii_alphanumeric).collect();
+    let key = if key.is_empty() { "woody".to_owned() } else { key };
+    Some(("x-opencode-session".to_owned(), format!("ses_{key}")))
+}
+
 pub(crate) fn resolve_bedrock_config(json: Option<&str>) -> Option<aion_config::config::BedrockConfig> {
     let bc: aionui_api_types::BedrockConfig = serde_json::from_str(json?).ok()?;
     Some(aion_config::config::BedrockConfig {
@@ -1487,6 +1507,25 @@ mod tests {
         assert!(!is_openai_host("https://openai.example.com/v1"));
         assert!(!is_openai_host(""));
         assert!(!is_openai_host("not-a-url"));
+    }
+
+    #[test]
+    fn opencode_gateway_gets_a_session_header_per_conversation() {
+        let header = |url: &str, key: &str| opencode_session_header(Some(url), key);
+        assert_eq!(
+            header("https://opencode.ai/inference/go/openai/v1", "conv-1a2b"),
+            Some(("x-opencode-session".to_owned(), "ses_conv1a2b".to_owned()))
+        );
+        assert!(header("https://OPENCODE.AI:443/zen/v1", "c").is_some());
+        assert!(header("https://api.opencode.ai/v1", "c").is_some());
+        assert_eq!(
+            header("https://opencode.ai/v1", "---").map(|(_, v)| v).as_deref(),
+            Some("ses_woody")
+        );
+        assert_eq!(header("https://api.deepseek.com/v1", "c"), None);
+        assert_eq!(header("https://opencode.ai.example.com/v1", "c"), None);
+        assert_eq!(header("https://example.com/opencode.ai/v1", "c"), None);
+        assert_eq!(opencode_session_header(None, "c"), None);
     }
 
     #[test]
