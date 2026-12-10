@@ -4862,6 +4862,13 @@ async fn manual_add_without_active_run_opens_system_lifecycle_run() {
             .contains("manually added teammate")
     );
     assert!(leader_content["content"].as_str().unwrap().contains(&added.slot_id));
+    // The lead must not take a roster change as a reason to start work or question the user.
+    assert!(
+        leader_content["content"]
+            .as_str()
+            .unwrap()
+            .contains("This is a roster notice, not a request")
+    );
 
     let added_messages = conv_repo.messages_for(&added.conversation_id);
     assert_eq!(added_messages.len(), 1);

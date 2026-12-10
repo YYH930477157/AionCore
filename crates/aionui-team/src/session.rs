@@ -1700,7 +1700,7 @@ impl TeamSession {
                 "team_system",
                 MailboxMessageType::Message,
                 &format!(
-                    "The user manually added teammate '{}' (slot_id={}, assistant_id={}, model={}). Call team_members to get the latest roster before delegating work.",
+                    "The user manually added teammate '{}' (slot_id={}, assistant_id={}, model={}). This is a roster notice, not a request: the user may give this teammate its own tasks. Do not start, plan or delegate new work and do not ask the user anything because of it; reply in one short line. Call team_members before you next delegate work.",
                     agent.name,
                     agent.slot_id,
                     agent.assistant_id.as_deref().unwrap_or(""),
