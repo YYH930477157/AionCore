@@ -1287,10 +1287,10 @@
         "en-US": "Documentation Expert",
         "zh-CN": "文档专家"
       },
-      "description": "Writes the product's user manual (Word) from the code and the requirement documents, and checks the requirement documents against the code: what matches, what differs and what is missing (Excel), with evidence for every item. Reads .docx, .xlsx, .pdf and .md; never changes code or requirement documents.",
+      "description": "Writes the product's user manual and order specification (Word) from the code and the requirement documents, in the company's template and document standard, and checks the requirement documents against the code: what matches, what differs and what is missing (Excel), with evidence for every item. Reads .docx, .xlsx, .pdf and .md; never changes code or requirement documents.",
       "description_i18n": {
-        "en-US": "Writes the product's user manual (Word) from the code and the requirement documents, and checks the requirement documents against the code: what matches, what differs and what is missing (Excel), with evidence for every item. Reads .docx, .xlsx, .pdf and .md; never changes code or requirement documents.",
-        "zh-CN": "根据代码和需求文档编写产品用户手册（Word），并对照代码检查需求文档：哪些一致、哪些不一致、哪些缺失（Excel），每一条都带证据。能读 .docx、.xlsx、.pdf 和 .md，不修改代码和需求文档。"
+        "en-US": "Writes the product's user manual and order specification (Word) from the code and the requirement documents, in the company's template and document standard, and checks the requirement documents against the code: what matches, what differs and what is missing (Excel), with evidence for every item. Reads .docx, .xlsx, .pdf and .md; never changes code or requirement documents.",
+        "zh-CN": "根据代码和需求文档，按公司模板和文档规范编写产品用户手册和订货规范（Word），并对照代码检查需求文档：哪些一致、哪些不一致、哪些缺失（Excel），每一条都带证据。能读 .docx、.xlsx、.pdf 和 .md，不修改代码和需求文档。"
       },
       "avatar": "avatars/woody-doc-specialist.jpg",
       "agent_ref": "aionrs",

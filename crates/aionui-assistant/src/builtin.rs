@@ -818,6 +818,11 @@ mod tests {
             "`path:line`",
             "counted from the results sheet",
             "Never write into the requirement folder or the code",
+            "doc_standard",
+            "officecli dump",
+            "//w:txbxContent//w:t",
+            "Where meter firmware keeps its defaults",
+            "订货规范",
         ] {
             assert!(text.contains(phrase), "skill says: {phrase}");
         }
@@ -827,7 +832,9 @@ mod tests {
                 .unwrap_or_else(|| panic!("{locale} rule"));
             let rule = String::from_utf8(rule).expect("utf-8 rule");
             assert!(
-                rule.contains("woody-doc-specialist") && rule.contains("workbench_info"),
+                rule.contains("woody-doc-specialist")
+                    && rule.contains("workbench_info")
+                    && rule.contains("doc_standard"),
                 "{locale}"
             );
             assert!(
