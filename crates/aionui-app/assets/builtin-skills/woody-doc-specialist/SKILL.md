@@ -21,6 +21,15 @@ Your first action, before any search or file read, is to load the `woody-codebas
 
 ## Reading requirement documents
 
+Use the project's document library first. It keeps the full text of Word, Excel and PDF documents in the project's `.woody/doc-library`, cut into passages by chapter, and finds passages by meaning and by exact words.
+
+1. `doc_library` (from the todo tools) with `op: add` and `path`: the requirement folder, or one file. It reads every .docx, .xlsx and .pdf in the folder and its subfolders; documents already in the library and unchanged are skipped. The answer lists each document's chapters and the files it could not read, with the reason (an old .doc or .xls, a scanned PDF, a password).
+2. To read a whole document, open the full-text Markdown file that `doc_library` `op: read` with `doc` names ("Full text: …") with your file tools. Tables are Markdown tables there, and `<!-- page n -->` marks PDF pages. For one chapter, use `op: read` with `doc` and `section` (a chapter number or title).
+3. To look up a fact (a value, a default, a code, a behavior), use `op: search` with the question; quote exact codes such as OBIS codes or register names as they are written. Then `op: read` with `doc` and `chunk` (and `around`) for the text around a passage. Cite the document, chapter and page that search gives.
+4. Search the library instead of opening the same file again. Add a document you meet later (an attachment, a standard) before you read it.
+
+Read a file with the tools below only when `doc_library` is not available or could not read that file; say so in your result.
+
 - `officecli` comes with Woody and is on your PATH. If the command is not found, say so in your reply and stop: never install it or anything else (no install scripts, no package managers, no downloads), even when another skill says how.
 - List the folder first (subfolders too) and read every requirement document in it, not a sample. Note each file's name, version and date as the document states them.
 - `.docx`: `officecli view "<file>" outline` for the structure, then `officecli view "<file>" text` (use `--start`/`--end` on long documents). Text mode shows a table only as `[/body/tbl[n]] [Table: …]`; read its cells with `officecli get "<file>" "/body/tbl[n]" --depth 2` (one line per cell, `tr[row]/tc[column]`). `officecli query "<file>" table` lists the tables but not their text.

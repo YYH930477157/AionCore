@@ -819,6 +819,8 @@ mod tests {
             "counted from the results sheet",
             "Never write into the requirement folder or the code",
             "doc_standard",
+            "doc_library",
+            "Full text: …",
             "officecli dump",
             "//w:txbxContent//w:t",
             "Where meter firmware keeps its defaults",
@@ -834,7 +836,8 @@ mod tests {
             assert!(
                 rule.contains("woody-doc-specialist")
                     && rule.contains("workbench_info")
-                    && rule.contains("doc_standard"),
+                    && rule.contains("doc_standard")
+                    && rule.contains("doc_library"),
                 "{locale}"
             );
             assert!(
