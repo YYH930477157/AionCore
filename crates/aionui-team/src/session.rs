@@ -3217,6 +3217,7 @@ mod tests {
             id: "t1".into(),
             name: "Test Team".into(),
             workspace: "/tmp/test-team".into(),
+            workspace_mode: "shared".into(),
             agents: vec![
                 TeamAgent {
                     slot_id: "lead-1".into(),

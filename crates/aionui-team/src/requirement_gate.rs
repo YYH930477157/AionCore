@@ -583,6 +583,60 @@ pub fn unplanned_requirements(state: &GateState, tasks: &[TeamTask]) -> Vec<(Str
     unplanned
 }
 
+/// Requirements a team can work on unattended, with their titles, in number order: confirmed by
+/// the user, not accepted, and not finished and waiting for the user's review. One the user sent
+/// back counts until a correction task has been created and everything is done again.
+pub fn night_work(state: &GateState, tasks: &[TeamTask]) -> Vec<(String, String)> {
+    let mut work: Vec<(u32, String, String)> = Vec::new();
+    for (key, confirmation) in &state.confirmations {
+        if confirmation.confirmed_at.is_none() || confirmation.accepted_at.is_some() {
+            continue;
+        }
+        let item = state.items.get(key);
+        let done = item.is_some_and(|item| item.stage == TeamRequirementStage::Done);
+        let corrected = confirmation.reopened_at.is_none_or(|at| {
+            tasks
+                .iter()
+                .any(|task| task.created_at >= at && extract_task_requirement_keys(task).contains(key))
+        });
+        if done && corrected {
+            continue;
+        }
+        let title = item
+            .map(|item| item.title.trim().to_owned())
+            .filter(|title| !title.is_empty())
+            .or_else(|| {
+                confirmation
+                    .record
+                    .iter()
+                    .flat_map(|round| round.exchanges.iter())
+                    .map(|exchange| exchange.question.trim())
+                    .find(|question| !question.is_empty())
+                    .map(|question| question.chars().take(80).collect())
+            })
+            .unwrap_or_default();
+        let number = key.strip_prefix('R').and_then(|n| n.parse().ok()).unwrap_or(u32::MAX);
+        work.push((number, key.clone(), title));
+    }
+    work.sort();
+    work.into_iter().map(|(_, key, title)| (key, title)).collect()
+}
+
+/// [`night_work`] of a team; empty without the gate, which is what confirms requirements.
+pub(crate) async fn night_work_for_team(
+    service: &TeamSessionService,
+    user_id: &str,
+    team_id: &str,
+    tasks: &[TeamTask],
+    agents: &[TeamAgent],
+) -> Result<Vec<(String, String)>, TeamError> {
+    if !gate_enabled(service, team_id) {
+        return Ok(Vec::new());
+    }
+    let state = load_gate_state(service, user_id, team_id, tasks, agents).await?;
+    Ok(night_work(&state, tasks))
+}
+
 /// [`unplanned_requirements`] of a team with the gate on; empty without the gate.
 pub(crate) async fn unplanned_for_team(
     service: &TeamSessionService,
@@ -1033,6 +1087,67 @@ mod tests {
         assert_eq!(with_brief(Some(&described), &brief), described);
         assert_eq!(with_brief(None, &brief), brief);
         assert_eq!(clip(&"x".repeat(5), 3), "xxx…");
+    }
+
+    #[test]
+    fn night_work_is_what_the_user_confirmed_and_is_not_waiting_for_review() {
+        let tasks = vec![
+            gate_task("i1", "[R1] change", None, TaskStatus::InProgress, 10),
+            gate_task("i3", "[R3] change", None, TaskStatus::Completed, 10),
+            gate_task("i4", "[R4] change", None, TaskStatus::Completed, 10),
+            gate_task("i5", "[R5] change", None, TaskStatus::Completed, 10),
+            gate_task("c5", "[R5] correction", None, TaskStatus::Completed, 40),
+        ];
+        let mut sent_back = confirmation("R4", 1, Some(5), 0);
+        sent_back.reopened_at = Some(30);
+        let mut corrected = confirmation("R5", 1, Some(5), 0);
+        corrected.reopened_at = Some(30);
+        let mut accepted = confirmation("R6", 1, Some(5), 0);
+        accepted.accepted_at = Some(50);
+        let mut unstarted = confirmation("R10", 1, Some(5), 0);
+        unstarted.record = vec![TeamConfirmationRound {
+            kind: "confirm".into(),
+            picked: true,
+            exchanges: vec![TeamConfirmationExchange {
+                question: "Raise the overvoltage threshold to 186.0 V?".into(),
+                answer: vec!["Confirmed".into()],
+            }],
+            answered_at: 5,
+        }];
+        let mut implementing = item("R1", TeamRequirementStage::Implementing, 0);
+        implementing.title = "Overvoltage threshold".into();
+        let gate = state(
+            vec![
+                confirmation("R1", 1, Some(5), 0),
+                confirmation("R2", 1, None, 0),
+                confirmation("R3", 1, Some(5), 0),
+                sent_back,
+                corrected,
+                accepted,
+                unstarted,
+            ],
+            vec![
+                implementing,
+                item("R3", TeamRequirementStage::Done, 0),
+                item("R4", TeamRequirementStage::Done, 0),
+                item("R5", TeamRequirementStage::Done, 1),
+            ],
+            None,
+        );
+        // R1 is being changed, R4 was sent back with no correction yet, R10 has nothing yet.
+        // Not R2 (not confirmed), R3 (done, waiting for review), R5 (corrected, waiting for
+        // review) or R6 (accepted). Numbers sort as numbers.
+        assert_eq!(
+            night_work(&gate, &tasks),
+            vec![
+                ("R1".to_owned(), "Overvoltage threshold".to_owned()),
+                ("R4".to_owned(), "R4".to_owned()),
+                (
+                    "R10".to_owned(),
+                    "Raise the overvoltage threshold to 186.0 V?".to_owned()
+                ),
+            ]
+        );
     }
 
     #[test]

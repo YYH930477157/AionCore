@@ -26,6 +26,8 @@ pub struct ActivityCursor {
 pub struct UpdateTeamParams {
     pub name: Option<String>,
     pub workspace: Option<String>,
+    /// `shared` or `isolated`.
+    pub workspace_mode: Option<String>,
     pub agents: Option<String>,
     pub lead_agent_id: Option<String>,
     pub session_mode: Option<String>,

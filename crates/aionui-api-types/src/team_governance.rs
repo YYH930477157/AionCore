@@ -313,6 +313,78 @@ pub struct TeamWatchdogAlertPayload {
     pub created_at: TimestampMs,
 }
 
+/// Body of `PUT /api/teams/:id/night-duty`: the team works unattended until `until`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamNightDutyRequest {
+    pub until: TimestampMs,
+    /// The end as the user reads it ("07:30"), for the lead's notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_label: Option<String>,
+    /// Absolute folders outside the team's workspace that members may still write to, such as
+    /// the knowledge folder of a team working in a separate worktree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writable_roots: Vec<String>,
+}
+
+/// What stopped a member during night duty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamNightBlockerKind {
+    /// A shell command that night duty refuses.
+    Command,
+    /// A file write outside the workspace.
+    Write,
+    /// A question for the user, saved for the morning.
+    Question,
+}
+
+/// One refused command, refused write or saved question of a night.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamNightBlocker {
+    pub id: String,
+    pub kind: TeamNightBlockerKind,
+    pub slot_id: String,
+    /// The command, the path, or the questions as one text.
+    pub detail: String,
+    /// Why it was refused (empty for a question).
+    #[serde(default)]
+    pub reason: String,
+    /// The questions as asked, for the user to answer in the morning.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<crate::TeamQuestionPrompt>,
+    /// How many times the same thing was refused.
+    pub count: u32,
+    pub at: TimestampMs,
+}
+
+/// A team's night duty: `GET`/`PUT`/`DELETE /api/teams/:id/night-duty`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamNightDuty {
+    pub team_id: String,
+    pub started_at: TimestampMs,
+    pub until: TimestampMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<TimestampMs>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writable_roots: Vec<String>,
+    /// Requirements the lead was handed when the duty started.
+    #[serde(default)]
+    pub requirements: Vec<String>,
+    #[serde(default)]
+    pub blockers: Vec<TeamNightBlocker>,
+}
+
+/// Body of `PATCH /api/teams/:id/workspace`: the team moves to another folder, such as its own
+/// worktree. The team's session is stopped first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamWorkspaceChangeRequest {
+    pub workspace: String,
+    /// `shared` or `isolated`.
+    pub workspace_mode: String,
+}
+
 /// Optional body for `POST /api/teams/:id/onboarding/release`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseOnboardingBarrierRequest {

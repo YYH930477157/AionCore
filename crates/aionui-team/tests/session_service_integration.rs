@@ -14,8 +14,8 @@ use aionui_ai_agent::{ActiveLeaseRegistry, AgentError, IWorkerTaskManager, Worke
 use aionui_api_types::{
     AcpBuildExtra, AcpConfigOptionDto, AcpConfigSelectOptionDto, AddAgentRequest, AssistantMcpBindingChanged,
     ConfigOptionConfirmation, CreateTeamRequest, GetConfigOptionsResponse, McpRuntimeSnapshot, SessionMcpServer,
-    SetConfigOptionRequest, SetConfigOptionResponse, TeamAgentInput, TeamMcpSelection, TeamRunSource, WebSocketMessage,
-    assistant_mcp_binding_fingerprint,
+    SetConfigOptionRequest, SetConfigOptionResponse, TeamAgentInput, TeamMcpSelection, TeamNightDutyRequest,
+    TeamQuestionPrompt, TeamRunSource, TeamWorkspaceChangeRequest, WebSocketMessage, assistant_mcp_binding_fingerprint,
 };
 use aionui_common::{
     AgentKillReason, AgentType, CapabilityOrigin, McpTransportCapabilities, PaginatedResult, ProviderWithModel,
@@ -995,6 +995,9 @@ impl ITeamRepository for FullMockTeamRepo {
         }
         if let Some(ref workspace) = params.workspace {
             team.workspace = workspace.clone();
+        }
+        if let Some(ref workspace_mode) = params.workspace_mode {
+            team.workspace_mode = workspace_mode.clone();
         }
         if let Some(ref agents) = params.agents {
             team.agents = agents.clone();
@@ -2344,6 +2347,7 @@ async fn recovery_creates_system_run_intents_without_restoring_old_memory_run() 
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Recover".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -2408,6 +2412,7 @@ async fn teammate_first_wake_uses_canonical_prompt_at_service_boundary() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Recover Teammate".into(),
                 agents: aionrs_two_agent_input(),
                 workspace: None,
@@ -2470,6 +2475,7 @@ async fn ensure_session_does_not_run_self_message_only_recovery_turn() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Self Only".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -2831,6 +2837,7 @@ async fn renew_active_lease_records_all_team_agent_conversations() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Lease Team".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -2895,6 +2902,7 @@ async fn renew_active_lease_rejects_team_owned_by_other_user() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Lease Team".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -2940,6 +2948,7 @@ async fn tc1_create_team_with_multiple_agents() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Alpha".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -2971,6 +2980,7 @@ async fn stop_team_processes_kills_members_but_keeps_rows() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Teardown Team".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -3018,6 +3028,7 @@ async fn stop_team_processes_rejects_unknown_or_foreign_team() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Owned".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -3046,6 +3057,7 @@ async fn create_team_rejects_existing_conversation_id_request_side_adoption() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "No Adoption".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -3083,6 +3095,7 @@ async fn create_team_with_workspace_writes_same_workspace_to_team_and_initial_ag
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Shared".into(),
                 agents: two_agent_input(),
                 workspace: Some(workspace.clone()),
@@ -3136,6 +3149,7 @@ async fn create_team_side_branch_backfills_project_binding_when_injected() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Bound".into(),
                 agents: two_agent_input(),
                 workspace: Some(workspace_dir.to_string_lossy().into_owned()),
@@ -3168,6 +3182,7 @@ async fn create_team_without_workspace_uses_leader_auto_workspace_for_all_initia
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Auto Shared".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -3250,6 +3265,7 @@ async fn tc_create_team_prefers_assistant_avatar_over_backend_logo() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Alpha".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -3322,6 +3338,7 @@ async fn tc_create_team_carries_assistant_identity_into_lead_conversation_extra(
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Alpha".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -3410,6 +3427,7 @@ async fn tc_create_team_derives_backend_from_assistant_when_backend_missing() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Assistant Lead".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -3498,6 +3516,7 @@ async fn tc_create_team_ignores_requested_backend_when_assistant_id_present() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Assistant Lead".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -3567,6 +3586,7 @@ async fn team_preset_assistant_snapshot_is_frozen() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Preset Team".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -3638,6 +3658,7 @@ async fn team_assistant_mcp_selection_wins_over_frozen_preset_defaults() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Assistant MCP Wins".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -3707,6 +3728,7 @@ async fn team_members_receive_only_their_own_assistant_mcp_binding() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Per Assistant MCP".into(),
                 agents: vec![
                     TeamAgentInput {
@@ -3772,6 +3794,7 @@ async fn assistant_mcp_change_refreshes_dormant_idle_and_duplicate_revisions() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Live MCP".into(),
                 agents: vec![
                     TeamAgentInput {
@@ -3907,6 +3930,7 @@ async fn full_reconcile_recovers_a_binding_change_whose_event_was_never_delivere
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Lagged MCP".into(),
                 agents: vec![
                     TeamAgentInput {
@@ -4029,6 +4053,7 @@ async fn spawned_preset_assistant_snapshot_is_frozen() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Spawn Preset".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -4079,6 +4104,7 @@ async fn ta_add_agent_uses_model_fallback_for_acp_backend() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Alpha".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -4175,6 +4201,7 @@ async fn ta_add_agent_derives_backend_from_assistant_when_backend_missing() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Alpha".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -4272,6 +4299,7 @@ async fn ta_add_agent_ignores_requested_backend_when_assistant_id_present() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -4315,6 +4343,7 @@ async fn tc2_create_single_agent_team() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Solo".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -4343,6 +4372,7 @@ async fn create_team_uses_explicit_leader_role_when_leader_is_not_first() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: vec![
                     TeamAgentInput {
@@ -4385,6 +4415,7 @@ async fn create_team_rejects_zero_leaders() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: vec![TeamAgentInput {
                     name: "Worker".into(),
@@ -4411,6 +4442,7 @@ async fn create_team_rejects_multiple_leaders() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: vec![
                     TeamAgentInput {
@@ -4448,6 +4480,7 @@ async fn create_team_rejects_unknown_role() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -4474,6 +4507,7 @@ async fn tc5_empty_agents_returns_error() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Empty".into(),
                 agents: vec![],
                 workspace: None,
@@ -4491,6 +4525,7 @@ async fn tc3_each_agent_has_conversation_id() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -4521,6 +4556,7 @@ async fn tl2_list_multiple_teams() {
     svc.create_team(
         "user1",
         CreateTeamRequest {
+            workspace_mode: None,
             name: "A".into(),
             agents: two_agent_input(),
             workspace: None,
@@ -4532,6 +4568,7 @@ async fn tl2_list_multiple_teams() {
     svc.create_team(
         "user1",
         CreateTeamRequest {
+            workspace_mode: None,
             name: "B".into(),
             agents: two_agent_input(),
             workspace: None,
@@ -4551,6 +4588,7 @@ async fn tl3_list_teams_filters_by_owner() {
     svc.create_team(
         "user1",
         CreateTeamRequest {
+            workspace_mode: None,
             name: "Owned".into(),
             agents: two_agent_input(),
             workspace: None,
@@ -4562,6 +4600,7 @@ async fn tl3_list_teams_filters_by_owner() {
     svc.create_team(
         "user2",
         CreateTeamRequest {
+            workspace_mode: None,
             name: "Other".into(),
             agents: two_agent_input(),
             workspace: None,
@@ -4584,6 +4623,7 @@ async fn tl_list_teams_includes_pending_confirmation_counts_without_rebuilding_t
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "With Confirmations".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -4619,6 +4659,246 @@ async fn tl_list_teams_includes_pending_confirmation_counts_without_rebuilding_t
     assert_eq!(after.build, before.build);
 }
 
+// -- Workspace move and night duty -------------------------------------------
+
+#[tokio::test]
+async fn change_workspace_moves_the_team_and_every_member() {
+    let (svc, team_repo, _task_manager, conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo(
+        success_factory(),
+        Arc::new(StubAgentMetadataRepo::empty()),
+    );
+    let created = svc
+        .create_team(
+            "user1",
+            CreateTeamRequest {
+                workspace_mode: None,
+                name: "Move".into(),
+                agents: two_agent_input(),
+                workspace: None,
+                guardrails: None,
+            },
+        )
+        .await
+        .unwrap();
+    let worktree = tempfile::tempdir().unwrap();
+    let target = worktree.path().to_string_lossy().into_owned();
+
+    let moved = svc
+        .change_workspace(
+            "user1",
+            &created.id,
+            TeamWorkspaceChangeRequest {
+                workspace: target.clone(),
+                workspace_mode: "isolated".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(created.workspace_mode, "shared");
+    assert_eq!(moved.workspace, target);
+    assert_eq!(moved.workspace_mode, "isolated");
+    let row = team_repo
+        .teams
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| t.id == created.id)
+        .cloned()
+        .unwrap();
+    assert_eq!(row.workspace_mode, "isolated");
+    for agent in &created.assistants {
+        let extra = conv_repo.get_extra(&agent.conversation_id).unwrap();
+        assert_eq!(extra["workspace"], target, "{}", agent.name);
+    }
+}
+
+#[tokio::test]
+async fn change_workspace_refuses_a_missing_folder_or_an_unknown_mode() {
+    let svc = setup();
+    let created = svc
+        .create_team(
+            "user1",
+            CreateTeamRequest {
+                workspace_mode: None,
+                name: "Stay".into(),
+                agents: two_agent_input(),
+                workspace: None,
+                guardrails: None,
+            },
+        )
+        .await
+        .unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let missing = folder.path().join("gone").to_string_lossy().into_owned();
+    for (workspace, mode) in [
+        (missing, "isolated"),
+        ("relative/path".to_owned(), "isolated"),
+        (folder.path().to_string_lossy().into_owned(), "elsewhere"),
+    ] {
+        let result = svc
+            .change_workspace(
+                "user1",
+                &created.id,
+                TeamWorkspaceChangeRequest {
+                    workspace: workspace.clone(),
+                    workspace_mode: mode.into(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(result, Err(TeamError::InvalidRequest(_))),
+            "{workspace} {mode}"
+        );
+    }
+    let unchanged = svc.get_team("user1", &created.id).await.unwrap();
+    assert_eq!(unchanged.workspace, created.workspace);
+}
+
+#[tokio::test]
+async fn a_team_created_in_its_own_worktree_keeps_the_isolated_mode() {
+    let (svc, team_repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo(
+        success_factory(),
+        Arc::new(StubAgentMetadataRepo::empty()),
+    );
+    let worktree = tempfile::tempdir().unwrap();
+    let created = svc
+        .create_team(
+            "user1",
+            CreateTeamRequest {
+                workspace_mode: Some("isolated".into()),
+                name: "Own".into(),
+                agents: two_agent_input(),
+                workspace: Some(worktree.path().to_string_lossy().into_owned()),
+                guardrails: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(created.workspace_mode, "isolated");
+    let row = team_repo
+        .teams
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| t.id == created.id)
+        .cloned()
+        .unwrap();
+    assert_eq!(row.workspace_mode, "isolated");
+    let read_back = svc.get_team("user1", &created.id).await.unwrap();
+    assert_eq!(read_back.workspace_mode, "isolated");
+}
+
+#[tokio::test]
+async fn creating_a_team_refuses_an_unknown_mode_or_isolation_without_a_folder() {
+    let svc = setup();
+    let folder = tempfile::tempdir().unwrap();
+    for (workspace, mode) in [
+        (None, "isolated"),
+        (Some(folder.path().to_string_lossy().into_owned()), "elsewhere"),
+    ] {
+        let result = svc
+            .create_team(
+                "user1",
+                CreateTeamRequest {
+                    workspace_mode: Some(mode.into()),
+                    name: "Bad".into(),
+                    agents: two_agent_input(),
+                    workspace: workspace.clone(),
+                    guardrails: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(result, Err(TeamError::InvalidRequest(_))),
+            "{workspace:?} {mode}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn night_duty_saves_questions_for_the_morning_and_refuses_confirmations() {
+    let svc = setup();
+    let created = svc
+        .create_team(
+            "user1",
+            CreateTeamRequest {
+                workspace_mode: None,
+                name: "Night".into(),
+                agents: two_agent_input(),
+                workspace: None,
+                guardrails: None,
+            },
+        )
+        .await
+        .unwrap();
+    let until = aionui_common::now_ms() + 3_600_000;
+    svc.governance()
+        .start_night_duty(&created.id, until, Some("07:30".into()), Vec::new(), vec!["R1".into()]);
+    let question = || {
+        vec![TeamQuestionPrompt {
+            question: "Which register holds the threshold?".into(),
+            header: String::new(),
+            options: Vec::new(),
+            multiple: false,
+        }]
+    };
+
+    let reply = svc
+        .ask_user(&created.id, "slot-lead", question(), Vec::new())
+        .await
+        .unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["saved_for_morning"], true);
+    assert!(reply["note"].as_str().unwrap().contains("07:30"));
+
+    let refused = svc
+        .ask_user(&created.id, "slot-lead", question(), vec!["R2".into()])
+        .await;
+    assert!(matches!(refused, Err(TeamError::InvalidRequest(msg)) if msg.contains("confirmed by day")));
+
+    let duty = svc.night_duty("user1", &created.id).await.unwrap().unwrap();
+    assert_eq!(duty.blockers.len(), 1);
+    assert_eq!(
+        duty.blockers[0].questions[0].question,
+        "Which register holds the threshold?"
+    );
+    let ended = svc.end_night_duty("user1", &created.id).await.unwrap().unwrap();
+    assert!(ended.ended_at.is_some());
+}
+
+#[tokio::test]
+async fn night_duty_must_end_in_the_future() {
+    let svc = setup();
+    let created = svc
+        .create_team(
+            "user1",
+            CreateTeamRequest {
+                workspace_mode: None,
+                name: "Past".into(),
+                agents: two_agent_input(),
+                workspace: None,
+                guardrails: None,
+            },
+        )
+        .await
+        .unwrap();
+    let result = svc
+        .start_night_duty(
+            "user1",
+            &created.id,
+            TeamNightDutyRequest {
+                until: aionui_common::now_ms() - 1,
+                until_label: None,
+                writable_roots: Vec::new(),
+            },
+        )
+        .await;
+    assert!(matches!(result, Err(TeamError::InvalidRequest(_))));
+    assert!(svc.night_duty("user1", &created.id).await.unwrap().is_none());
+}
+
 // -- Get team -----------------------------------------------------------------
 
 #[tokio::test]
@@ -4628,6 +4908,7 @@ async fn tg1_get_existing_team() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Alpha".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -4657,6 +4938,7 @@ async fn tg3_get_team_rejects_cross_user_access() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Private".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -4680,6 +4962,7 @@ async fn td1_delete_existing_team() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -4710,6 +4993,7 @@ async fn tr1_rename_existing_team() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Old".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -4738,6 +5022,7 @@ async fn tr5_rename_team_rejects_cross_user_access() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Private".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -4763,6 +5048,7 @@ async fn aa1_add_agent_to_team() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -4814,6 +5100,7 @@ async fn manual_add_without_active_run_opens_system_lifecycle_run() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -4895,6 +5182,7 @@ async fn add_agent_rejects_leader_role() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -4938,6 +5226,7 @@ async fn add_agent_allows_same_assistant_id_multiple_times() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -4996,6 +5285,7 @@ async fn manual_add_agent_active_session_attaches_runtime_in_background_without_
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -5077,6 +5367,7 @@ async fn manual_add_agent_attach_failure_marks_slot_error_without_leader_notice(
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -5255,6 +5546,7 @@ async fn reensure_with_failed_teammate_keeps_team_usable_and_inline() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Re-ensure with broken teammate".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -5372,6 +5664,7 @@ async fn failed_member_stays_inline_and_removal_restores_ready() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Failed member removal".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -5472,6 +5765,7 @@ async fn remove_during_attach_cancels_work_and_rejects_late_ready() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Remove attaching member".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -5555,6 +5849,7 @@ async fn aa_add_agent_inherits_team_workspace() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -5604,6 +5899,7 @@ async fn add_agent_backfills_empty_team_workspace_from_leader_workspace() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Legacy".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -5661,6 +5957,7 @@ async fn add_agent_uses_team_temp_workspace_when_team_and_leader_workspaces_are_
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Legacy Empty".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -5725,6 +6022,7 @@ async fn add_agent_does_not_create_teammate_when_workspace_writeback_fails() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Writeback Failure".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -5778,6 +6076,7 @@ async fn add_agent_continues_when_team_temp_leader_patch_fails() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Patch Failure".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -5843,6 +6142,7 @@ async fn provisioning_writes_typed_team_binding_for_create_and_add_agent() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Typed".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -5919,6 +6219,7 @@ async fn provisioning_resolves_acp_backend_from_agent_metadata() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Metadata ACP".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -5986,6 +6287,7 @@ async fn ar1_remove_agent_from_team() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6013,6 +6315,7 @@ async fn membership_persist_failure_does_not_delete_the_conversation() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Removal persistence failure".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6060,6 +6363,7 @@ async fn remove_tolerates_current_session_already_missing_the_slot() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Already absent runtime slot".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6101,6 +6405,7 @@ async fn manual_remove_agent_projects_team_system_message_without_active_team_ru
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6137,6 +6442,7 @@ async fn remove_agent_rejects_leader() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6161,6 +6467,7 @@ async fn ar4_remove_nonexistent_agent() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6181,6 +6488,7 @@ async fn an1_rename_agent() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6208,6 +6516,7 @@ async fn observed_model_switch_updates_all_model_facts_and_survives_rebuild() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6263,6 +6572,7 @@ async fn ensure_session_repairs_legacy_model_facts_from_confirmed_selection() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6333,6 +6643,7 @@ async fn setting_the_model_config_option_persists_roster_conversation_and_live_s
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6412,6 +6723,7 @@ async fn setting_a_non_model_config_option_leaves_the_model_untouched() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6460,6 +6772,7 @@ async fn update_agent_model_rejects_an_empty_model_without_changing_the_roster()
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6492,6 +6805,7 @@ async fn an3_rename_nonexistent_agent() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6516,6 +6830,7 @@ async fn es1_ensure_session_creates_session() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6587,6 +6902,7 @@ async fn spawn_agent_in_session_succeeds_without_active_team_run() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Alpha".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6646,6 +6962,7 @@ async fn leader_spawn_then_immediate_ensure_joins_the_same_attach_operation() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Leader spawn reconciliation".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6707,6 +7024,7 @@ async fn lead_send_agent_message_without_active_run_opens_system_lifecycle_run()
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Alpha".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6756,6 +7074,7 @@ async fn lead_shutdown_agent_without_active_run_opens_system_lifecycle_run() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Alpha".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6808,6 +7127,7 @@ async fn spawn_agent_in_session_aborts_lease_when_persistence_fails() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Alpha".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6855,6 +7175,7 @@ async fn spawn_agent_in_session_compensates_when_welcome_mailbox_write_fails() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Alpha".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6895,6 +7216,7 @@ async fn es2_ensure_session_is_idempotent() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6922,6 +7244,7 @@ async fn es4_ensure_session_rejects_cross_user_access() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Private".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6960,6 +7283,7 @@ async fn ensure_session_broadcasts_starting_and_ready_session_status() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -6997,6 +7321,7 @@ async fn ensure_session_existing_ready_session_broadcasts_ready_terminal_status(
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -7036,6 +7361,7 @@ async fn ss1_stop_session() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -7056,6 +7382,7 @@ async fn ss3_stop_session_without_active_is_noop() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -7075,6 +7402,7 @@ async fn ss4_stop_session_rejects_cross_user_access() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Private".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -7107,6 +7435,7 @@ async fn sm1_send_message_with_active_session() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -7129,6 +7458,7 @@ async fn sm2_send_message_rejects_cross_user_access() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Private".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -7150,6 +7480,7 @@ async fn sa_send_message_to_agent_with_active_session() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -7173,6 +7504,7 @@ async fn sa2_send_message_to_agent_rejects_cross_user_access() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Private".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -7197,6 +7529,7 @@ async fn sa3_send_message_to_nonexistent_agent() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -7224,6 +7557,7 @@ async fn dispose_all_cleans_up_sessions() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "A".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -7236,6 +7570,7 @@ async fn dispose_all_cleans_up_sessions() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "B".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -7266,6 +7601,7 @@ async fn td_delete_team_stops_session() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -7293,6 +7629,7 @@ async fn d9_create_team_persists_without_warming_initial_agents() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -7324,6 +7661,7 @@ async fn d9_ensure_session_warms_up_only_the_lead() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -7366,6 +7704,7 @@ async fn d9_ensure_session_warms_up_only_the_lead_without_teammate_stagger() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: five_agent_input_leader_not_first(),
                 workspace: None,
@@ -7436,6 +7775,7 @@ async fn d9_ensure_session_persists_team_mcp_stdio_config() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: aionrs_two_agent_input(),
                 workspace: None,
@@ -7485,6 +7825,7 @@ async fn direct_cli_ensure_session_persists_team_mcp_stdio_config_for_every_desc
             .create_team(
                 "user1",
                 CreateTeamRequest {
+                    workspace_mode: None,
                     name: format!("Direct {backend}"),
                     agents: vec![TeamAgentInput {
                         name: "Lead".into(),
@@ -7515,6 +7856,7 @@ async fn d9_ensure_session_is_idempotent() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -7548,6 +7890,7 @@ async fn manual_add_then_immediate_ensure_joins_attach_without_rebuilding_sessio
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Join dynamic attach".into(),
                 agents: vec![team_agent_input("Lead", "lead", "claude")],
                 workspace: None,
@@ -7620,6 +7963,7 @@ async fn concurrent_ensures_launch_one_dynamic_attach() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Concurrent repair".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -7689,6 +8033,7 @@ async fn stopped_session_rejects_late_attach_completion() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Stopped late attach".into(),
                 agents: vec![team_agent_input("Lead", "lead", "claude")],
                 workspace: None,
@@ -7788,6 +8133,7 @@ async fn d9_ensure_session_rollbacks_when_build_fails() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -7855,6 +8201,7 @@ async fn cold_bootstrap_failure_stops_session_when_leader_attach_fails() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: four_agent_input_leader_not_first(),
                 workspace: None,
@@ -7933,6 +8280,7 @@ async fn ensure_session_serializes_manual_add_until_rebuild_completes() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -8002,6 +8350,7 @@ async fn ensure_session_serializes_manual_remove_until_rebuild_completes() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -8054,6 +8403,7 @@ async fn ensure_session_serializes_manual_rename_until_rebuild_completes() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -8113,6 +8463,7 @@ async fn w4_d23_concurrent_add_agent_preserves_every_insertion() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: vec![TeamAgentInput {
                     name: "Lead".into(),
@@ -8191,6 +8542,7 @@ async fn d115_remove_team_kills_every_agent_process() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "T".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -8248,6 +8600,7 @@ async fn attach_agent_runtime_wakes_dormant_teammate() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Directed attach".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -8295,6 +8648,7 @@ async fn attach_agent_runtime_rejects_cross_user() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Directed attach isolation".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -8331,6 +8685,7 @@ async fn attach_agent_runtime_rejects_unknown_slot() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Directed attach unknown slot".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -8363,6 +8718,7 @@ async fn waking_dormant_teammate_does_not_resurface_session_starting() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Lazy wakeup overlay".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -8447,6 +8803,7 @@ async fn failed_teammate_wakeup_does_not_flip_session_to_failed() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Teammate failure stays inline".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -8528,6 +8885,7 @@ async fn lazy_attach_failure_preserves_unread_and_skips_leader_on_human_delivery
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Lazy failure preserves unread".into(),
                 agents: two_agent_input(),
                 workspace: None,
@@ -8632,6 +8990,7 @@ async fn agent_triggered_attach_failure_notifies_leader() {
         .create_team(
             "user1",
             CreateTeamRequest {
+                workspace_mode: None,
                 name: "Agent-triggered failure notifies leader".into(),
                 agents: two_agent_input(),
                 workspace: None,

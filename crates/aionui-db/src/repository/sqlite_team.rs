@@ -91,6 +91,9 @@ impl ITeamRepository for SqliteTeamRepository {
         if params.workspace.is_some() {
             set_clauses.push("workspace = ?");
         }
+        if params.workspace_mode.is_some() {
+            set_clauses.push("workspace_mode = ?");
+        }
         if params.agents.is_some() {
             set_clauses.push("agents = ?");
         }
@@ -126,6 +129,9 @@ impl ITeamRepository for SqliteTeamRepository {
         }
         if let Some(ref workspace) = params.workspace {
             query = query.bind(workspace);
+        }
+        if let Some(ref workspace_mode) = params.workspace_mode {
+            query = query.bind(workspace_mode);
         }
         if let Some(ref agents) = params.agents {
             query = query.bind(agents);

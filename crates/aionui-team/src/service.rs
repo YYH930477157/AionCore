@@ -13,10 +13,11 @@ use aionui_api_types::{
     InterruptTeamAgentRequest, ReleaseOnboardingBarrierRequest, SetConfigOptionRequest, SetConfigOptionResponse,
     TeamActivityCursor, TeamActivityPageResponse, TeamAgentResponse, TeamAgentRuntimeStatus, TeamBatchState,
     TeamContextResetAvailability, TeamContextResetResponse, TeamContextResetRuntimeStatus, TeamContextResetStatus,
-    TeamGuardrails, TeamInterruptAgentResponse, TeamMailboxMessageResponse, TeamMemberExtras, TeamResponse,
-    TeamRunAckResponse, TeamRunStateResponse, TeamSessionBinding, TeamSessionPhase, TeamSessionStatus,
-    TeamSessionStatusPayload, TeamTaskResponse, TeamToolCall, TeamToolContextResponse, TeamToolErrorCode,
-    TeamToolErrorPayload, TeamToolTransport, TeamUserQuestionResponse, TeamWithdrawMessageResponse, WebSocketMessage,
+    TeamGuardrails, TeamInterruptAgentResponse, TeamMailboxMessageResponse, TeamMemberExtras, TeamNightDuty,
+    TeamNightDutyRequest, TeamResponse, TeamRunAckResponse, TeamRunStateResponse, TeamSessionBinding, TeamSessionPhase,
+    TeamSessionStatus, TeamSessionStatusPayload, TeamTaskResponse, TeamToolCall, TeamToolContextResponse,
+    TeamToolErrorCode, TeamToolErrorPayload, TeamToolTransport, TeamUserQuestionResponse, TeamWithdrawMessageResponse,
+    TeamWorkspaceChangeRequest, WebSocketMessage,
 };
 use aionui_common::{AgentKillReason, ConversationStatus, TimestampMs, generate_id, now_ms};
 use aionui_db::models::TeamRow;
@@ -844,6 +845,21 @@ impl TeamSessionService {
             Some(workspace) if !workspace.is_empty() => Some(validate_create_workspace_path(workspace)?),
             _ => None,
         };
+        let workspace_mode = match req.workspace_mode.as_deref().map(str::trim) {
+            None | Some("") | Some("shared") => "shared",
+            // The client made the worktree; without a folder there is nothing to isolate.
+            Some("isolated") if shared_workspace.is_some() => "isolated",
+            Some("isolated") => {
+                return Err(TeamError::InvalidRequest(
+                    "an isolated team needs the folder of its worktree as its workspace".into(),
+                ));
+            }
+            Some(_) => {
+                return Err(TeamError::InvalidRequest(
+                    "workspace_mode must be shared or isolated".into(),
+                ));
+            }
+        };
 
         let team_id = generate_id();
         let now = now_ms();
@@ -874,7 +890,7 @@ impl TeamSessionService {
             user_id: user_id.to_owned(),
             name: req.name.clone(),
             workspace: team_workspace.clone(),
-            workspace_mode: "shared".into(),
+            workspace_mode: workspace_mode.into(),
             agents: agents_json,
             lead_agent_id: lead_agent_id.clone(),
             session_mode: None,
@@ -891,6 +907,7 @@ impl TeamSessionService {
             id: team_id,
             name: req.name,
             workspace: team_workspace,
+            workspace_mode: workspace_mode.into(),
             agents,
             lead_agent_id,
             guardrails,
@@ -2941,6 +2958,119 @@ impl TeamSessionService {
         self.sessions.len()
     }
 
+    /// Starts night duty, or moves the end of a running one. The lead is handed the confirmed
+    /// requirements that are not done; with none, night duty does not start.
+    pub async fn start_night_duty(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        req: TeamNightDutyRequest,
+    ) -> Result<TeamNightDuty, TeamError> {
+        self.load_owned_team(user_id, team_id).await?;
+        if req.until <= now_ms() {
+            return Err(TeamError::InvalidRequest("night duty must end in the future".into()));
+        }
+        if let Some(running) = self.governance.active_night_duty(team_id) {
+            let (duty, _) = self.governance.start_night_duty(
+                team_id,
+                req.until,
+                req.until_label,
+                req.writable_roots,
+                running.requirements,
+            );
+            return Ok(duty);
+        }
+        self.ensure_session_inner(team_id, Some(user_id)).await?;
+        let session = self.published_session(team_id)?;
+        let scheduler = session.scheduler();
+        let agents = scheduler.list_agents().await;
+        let tasks = scheduler.list_tasks().await?;
+        let work = crate::requirement_gate::night_work_for_team(self, user_id, team_id, &tasks, &agents).await?;
+        if work.is_empty() {
+            return Err(TeamError::InvalidRequest(
+                "no confirmed requirement is waiting for work".into(),
+            ));
+        }
+        let keys = work.iter().map(|(key, _)| key.clone()).collect();
+        let notice = crate::night_duty::start_notice(&work, req.until_label.as_deref());
+        let (duty, _) = self
+            .governance
+            .start_night_duty(team_id, req.until, req.until_label, req.writable_roots, keys);
+        if let Err(error) = session.notify_leader_requirement(&notice).await {
+            self.governance.end_night_duty(team_id);
+            return Err(error);
+        }
+        info!(team_id, until = duty.until, "night duty started");
+        Ok(duty)
+    }
+
+    /// Ends the team's night duty and returns it with what blocked the members.
+    pub async fn end_night_duty(&self, user_id: &str, team_id: &str) -> Result<Option<TeamNightDuty>, TeamError> {
+        self.load_owned_team(user_id, team_id).await?;
+        let duty = self.governance.end_night_duty(team_id);
+        if duty.is_some() {
+            info!(team_id, "night duty ended");
+        }
+        Ok(duty)
+    }
+
+    /// The team's night duty, running or last ended; `None` before the first one.
+    pub async fn night_duty(&self, user_id: &str, team_id: &str) -> Result<Option<TeamNightDuty>, TeamError> {
+        self.load_owned_team(user_id, team_id).await?;
+        Ok(self.governance.night_duty(team_id))
+    }
+
+    /// Moves the team to another folder, such as its own worktree. The session stops first and
+    /// every member's conversation moves with the team; the next start uses the new folder.
+    pub async fn change_workspace(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        req: TeamWorkspaceChangeRequest,
+    ) -> Result<TeamResponse, TeamError> {
+        let workspace = req.workspace.trim();
+        if !matches!(req.workspace_mode.as_str(), "shared" | "isolated") {
+            return Err(TeamError::InvalidRequest(
+                "workspace_mode must be shared or isolated".into(),
+            ));
+        }
+        let folder = Path::new(workspace);
+        if workspace.is_empty() || !folder.is_absolute() || !folder.is_dir() {
+            return Err(TeamError::InvalidRequest(
+                "the workspace must be an existing folder given as an absolute path".into(),
+            ));
+        }
+        if self.governance.active_night_duty(team_id).is_some() {
+            return Err(TeamError::InvalidRequest(
+                "the team is on night duty; end it before moving the team".into(),
+            ));
+        }
+        let row = self.load_owned_team_row(user_id, team_id).await?;
+        let team = Team::from_row(&row)?;
+        self.stop_session_unchecked(team_id);
+        for agent in &team.agents {
+            self.conversation_port
+                .patch_runtime_config(&agent.conversation_id, serde_json::json!({ "workspace": workspace }))
+                .await?;
+        }
+        let (project_id, folder_id) = self.resolve_binding_best_effort(user_id, workspace).await;
+        self.repo
+            .update_team(
+                user_id,
+                team_id,
+                &UpdateTeamParams {
+                    workspace: Some(workspace.to_owned()),
+                    workspace_mode: Some(req.workspace_mode.clone()),
+                    project_id,
+                    folder_id,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        info!(team_id, workspace_mode = %req.workspace_mode, "team moved to another workspace");
+        self.get_team(user_id, team_id).await
+    }
+
     pub async fn stop_session(&self, user_id: &str, team_id: &str) -> Result<(), TeamError> {
         self.load_owned_team(user_id, team_id).await?;
         self.stop_session_unchecked(team_id);
@@ -3134,7 +3264,9 @@ impl TeamSessionService {
             .await
     }
 
-    /// Backs `team_ask_user`: waits until the user answers in the UI.
+    /// Backs `team_ask_user`: waits until the user answers in the UI. During night duty nobody
+    /// answers: the question is saved for the morning report and the member goes on at once, and
+    /// a requirement confirmation is refused.
     pub async fn ask_user(
         &self,
         team_id: &str,
@@ -3142,6 +3274,28 @@ impl TeamSessionService {
         questions: Vec<aionui_api_types::TeamQuestionPrompt>,
         confirm_requirements: Vec<String>,
     ) -> Result<String, TeamError> {
+        if let Some(duty) = self.governance.active_night_duty(team_id) {
+            if !confirm_requirements.is_empty() {
+                return Err(TeamError::InvalidRequest(crate::night_duty::confirmation_refused_text()));
+            }
+            if questions.iter().all(|q| q.question.trim().is_empty()) {
+                return Err(TeamError::InvalidRequest(
+                    "team_ask_user needs at least one question".into(),
+                ));
+            }
+            if self
+                .governance
+                .save_night_question(team_id, caller_slot_id, questions.clone())
+                .is_some()
+            {
+                info!(
+                    team_id,
+                    slot_id = caller_slot_id,
+                    "night duty saved a question for the morning"
+                );
+                return Ok(crate::night_duty::question_saved_text(duty.until_label.as_deref()));
+            }
+        }
         let session = self.published_session(team_id)?;
         if confirm_requirements.is_empty() {
             return session.ask_user(caller_slot_id, questions).await;
@@ -4144,6 +4298,7 @@ mod tests {
 
     fn two_agent_team_request(name: &str) -> aionui_api_types::CreateTeamRequest {
         aionui_api_types::CreateTeamRequest {
+            workspace_mode: None,
             name: name.into(),
             agents: vec![
                 aionui_api_types::TeamAgentInput {

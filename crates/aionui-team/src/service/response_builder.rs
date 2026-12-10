@@ -11,6 +11,7 @@ impl TeamSessionService {
             id: team.id.clone(),
             name: team.name.clone(),
             workspace: team.workspace.clone(),
+            workspace_mode: team.workspace_mode.clone(),
             assistants: agents,
             leader_assistant_id: team.lead_agent_id.clone(),
             guardrails: team.guardrails.clone(),

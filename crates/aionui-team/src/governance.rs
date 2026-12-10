@@ -5,8 +5,9 @@ use std::sync::{Arc, RwLock};
 use aionui_ai_agent::{ConversationToolGuard, ToolGuardDecision};
 use aionui_api_types::{
     TeamGuardrailLevel, TeamGuardrailMetric, TeamGuardrailSource, TeamGuardrailTriggeredPayload, TeamGuardrails,
-    TeamMemberWritePolicy, TeamOnboardingBarrierState, TeamOnboardingBarrierStatus, TeamPolicyViolationOwner,
-    TeamPolicyViolationPayload, TeamPolicyViolationReason, TeamProtectedRegion, WebSocketMessage,
+    TeamMemberWritePolicy, TeamNightBlocker, TeamNightBlockerKind, TeamNightDuty, TeamOnboardingBarrierState,
+    TeamOnboardingBarrierStatus, TeamPolicyViolationOwner, TeamPolicyViolationPayload, TeamPolicyViolationReason,
+    TeamProtectedRegion, WebSocketMessage,
 };
 use aionui_common::{TimestampMs, generate_id, now_ms};
 use aionui_realtime::EventBroadcaster;
@@ -15,6 +16,7 @@ use serde_json::Value;
 use tracing::{info, warn};
 
 use crate::events::TEAM_POLICY_VIOLATION_EVENT;
+use crate::night_duty::{self, NightDutyState};
 use crate::orchestration::{TeamTaskOrchestrationMeta, extract_task_requirement_keys};
 use crate::types::{TaskStatus, TeamAgent, TeamTask, TeammateRole};
 
@@ -113,6 +115,8 @@ pub struct TeamGovernanceRegistry {
     teams: DashMap<String, Arc<RwLock<TeamGovernanceEntry>>>,
     /// `conversation_id` -> `(team_id, slot_id)`.
     conv_index: DashMap<String, (String, String)>,
+    /// Night duty per team: the running one, or the last one until the next starts.
+    night: DashMap<String, NightDutyState>,
 }
 
 impl TeamGovernanceRegistry {
@@ -179,6 +183,7 @@ impl TeamGovernanceRegistry {
 
     /// Removes all governance state and conversation mappings for a deleted team.
     pub fn remove_team(&self, team_id: &str) {
+        self.night.remove(team_id);
         if let Some((_, entry_arc)) = self.teams.remove(team_id)
             && let Ok(entry) = entry_arc.read()
         {
@@ -242,6 +247,125 @@ impl TeamGovernanceRegistry {
             .get(team_id)
             .and_then(|e| e.read().ok().map(|guard| guard.guardrails.clone()))
             .unwrap_or_default()
+    }
+
+    /// Starts night duty, or moves the end of a running one and keeps its blockers. Returns the
+    /// duty and whether it just started.
+    pub fn start_night_duty(
+        &self,
+        team_id: &str,
+        until: TimestampMs,
+        until_label: Option<String>,
+        writable_roots: Vec<String>,
+        requirements: Vec<String>,
+    ) -> (TeamNightDuty, bool) {
+        if let Some(mut running) = self.night.get_mut(team_id)
+            && running.is_active(now_ms())
+        {
+            running.duty.until = until;
+            running.duty.until_label = until_label;
+            running.duty.writable_roots = writable_roots;
+            return (running.duty.clone(), false);
+        }
+        let mut state = NightDutyState::new(team_id, until, writable_roots, requirements);
+        state.duty.until_label = until_label;
+        let duty = state.duty.clone();
+        self.night.insert(team_id.to_owned(), state);
+        (duty, true)
+    }
+
+    /// Ends the team's night duty; it stays readable until the next one starts. A duty past its
+    /// end ended at its end.
+    pub fn end_night_duty(&self, team_id: &str) -> Option<TeamNightDuty> {
+        let mut state = self.night.get_mut(team_id)?;
+        if state.duty.ended_at.is_none() {
+            state.duty.ended_at = Some(now_ms().min(state.duty.until));
+        }
+        Some(state.duty.clone())
+    }
+
+    /// The team's night duty, running or last ended.
+    pub fn night_duty(&self, team_id: &str) -> Option<TeamNightDuty> {
+        self.night.get(team_id).map(|state| state.duty.clone())
+    }
+
+    /// The team's night duty while it runs.
+    pub fn active_night_duty(&self, team_id: &str) -> Option<TeamNightDuty> {
+        self.night
+            .get(team_id)
+            .filter(|state| state.is_active(now_ms()))
+            .map(|state| state.duty.clone())
+    }
+
+    /// Saves a member's question for the morning while night duty runs; `None` by day.
+    pub fn save_night_question(
+        &self,
+        team_id: &str,
+        slot_id: &str,
+        questions: Vec<aionui_api_types::TeamQuestionPrompt>,
+    ) -> Option<TeamNightBlocker> {
+        let mut state = self.night.get_mut(team_id)?;
+        if !state.is_active(now_ms()) {
+            return None;
+        }
+        let detail = questions
+            .iter()
+            .map(|q| q.question.trim())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        Some(state.record_with_questions(TeamNightBlockerKind::Question, slot_id, &detail, "", questions))
+    }
+
+    /// Night duty's check of a tool call: `None` lets the usual checks decide.
+    fn night_check(
+        &self,
+        team_id: &str,
+        slot_id: &str,
+        workspace: &str,
+        tool_name: &str,
+        input: &Value,
+    ) -> Option<ToolGuardDecision> {
+        let mut state = self.night.get_mut(team_id)?;
+        if !state.is_active(now_ms()) {
+            return None;
+        }
+        let (team_workspace, auxiliary) = self
+            .teams
+            .get(team_id)
+            .and_then(|entry| {
+                entry.read().ok().map(|entry| {
+                    let auxiliary = entry
+                        .agents
+                        .iter()
+                        .find(|agent| agent.slot_id == slot_id)
+                        .map(|agent| absolute_auxiliary_roots(agent.write_policy.as_ref()))
+                        .unwrap_or_default();
+                    (entry.workspace.clone(), auxiliary)
+                })
+            })
+            .unwrap_or_default();
+        let mut extra = state.duty.writable_roots.clone();
+        extra.extend(auxiliary);
+        let roots = night_duty::writable_roots(workspace, &team_workspace, &extra);
+        if let Some((command, workdir)) = night_duty::shell_command(tool_name, input) {
+            let cwd = match workdir {
+                Some(dir) if is_absolute_path(&dir) => dir,
+                Some(dir) => Path::new(workspace).join(dir).to_string_lossy().into_owned(),
+                None => workspace.to_owned(),
+            };
+            let reason = night_duty::refuse_command(&command, &cwd, &roots)?;
+            state.record(TeamNightBlockerKind::Command, slot_id, &command, &reason);
+            info!(team_id, slot_id, "night duty refused a command");
+            return Some(ToolGuardDecision::Deny(night_duty::refusal_text(&reason)));
+        }
+        let target = extract_write_target_path(tool_name, input)?;
+        if night_duty::inside_roots(&target, workspace, &roots) {
+            return None;
+        }
+        let reason = "writing outside the workspace waits for the user";
+        state.record(TeamNightBlockerKind::Write, slot_id, &target, reason);
+        info!(team_id, slot_id, "night duty refused a write outside the workspace");
+        Some(ToolGuardDecision::Deny(night_duty::refusal_text(reason)))
     }
 
     /// Grants exclusive write permission for normalized workspace paths to `slot_id`.
@@ -679,6 +803,9 @@ impl ConversationToolGuard for TeamGovernanceRegistry {
         let Some((team_id, slot_id)) = self.lookup_conversation(conversation_id) else {
             return ToolGuardDecision::Allow;
         };
+        if let Some(decision) = self.night_check(&team_id, &slot_id, workspace, tool_name, input) {
+            return decision;
+        }
         let Some(raw_target_path) = extract_write_target_path(tool_name, input) else {
             return ToolGuardDecision::Allow;
         };
@@ -802,6 +929,35 @@ fn is_read_only_poll_tool(tool_name: &str) -> bool {
 }
 
 /// Extracts the target file path for file-mutating built-in / MCP tools.
+/// The absolute folders a member's policy lets it write to outside the workspace, without the
+/// glob part: the knowledge and team folders of a team in a separate worktree.
+fn absolute_auxiliary_roots(policy: Option<&TeamMemberWritePolicy>) -> Vec<String> {
+    let paths: &[String] = match policy {
+        Some(
+            TeamMemberWritePolicy::Readonly {
+                auxiliary_writable_paths,
+            }
+            | TeamMemberWritePolicy::Scoped {
+                auxiliary_writable_paths,
+                ..
+            },
+        ) => auxiliary_writable_paths,
+        _ => &[],
+    };
+    paths
+        .iter()
+        .filter(|path| is_absolute_path(path))
+        .map(|path| {
+            path.split('*')
+                .next()
+                .unwrap_or(path)
+                .trim_end_matches(['/', '\\'])
+                .to_owned()
+        })
+        .filter(|path| !path.is_empty())
+        .collect()
+}
+
 pub fn extract_write_target_path(tool_name: &str, input: &Value) -> Option<String> {
     let lower = tool_name.to_ascii_lowercase();
     let is_write = matches!(
@@ -1621,6 +1777,88 @@ mod tests {
             edit("conv-lead", "src/main.c", "a"),
             ToolGuardDecision::Deny(msg) if msg.contains("TEAM_WRITE_READONLY_ROLE")
         ));
+    }
+
+    #[test]
+    fn night_duty_refuses_pushes_and_outside_writes_and_records_them() {
+        let reg = expert_team(
+            "E:/Proj-team",
+            "E:/Proj/.woody",
+            "E:/Proj/.woody/Chats/2026-12-09_team/",
+        );
+        let run =
+            |conv: &str, cmd: &str| reg.check_tool_call(conv, "E:/Proj-team", "ExecCommand", &json!({ "cmd": cmd }));
+        // By day the guard leaves shell commands alone.
+        assert_eq!(run("conv-alarm", "git push"), ToolGuardDecision::Allow);
+
+        let until = now_ms() + 3_600_000;
+        let (duty, started) =
+            reg.start_night_duty("team-1", until, Some("07:30".into()), Vec::new(), vec!["R1".into()]);
+        assert!(started && duty.blockers.is_empty());
+        assert!(matches!(
+            run("conv-alarm", "git push origin team/x"),
+            ToolGuardDecision::Deny(msg) if msg.starts_with("Night duty:") && msg.contains("git")
+        ));
+        assert_eq!(run("conv-alarm", "cmake --build build"), ToolGuardDecision::Allow);
+        // The knowledge folder in the chosen folder stays writable through the member's policy.
+        assert_eq!(
+            run("conv-alarm", "echo x >> E:/Proj/.woody/notes.md"),
+            ToolGuardDecision::Allow
+        );
+        let outside = reg.check_tool_call(
+            "conv-alarm",
+            "E:/Proj-team",
+            "Write",
+            &json!({ "file_path": "C:/Users/someone/a.txt", "content": "x" }),
+        );
+        assert!(matches!(outside, ToolGuardDecision::Deny(msg) if msg.contains("outside the workspace")));
+        // Inside the workspace the usual write scope still decides.
+        assert_eq!(
+            reg.check_tool_call(
+                "conv-alarm",
+                "E:/Proj-team",
+                "Write",
+                &json!({ "file_path": "src/alarm/a.c", "content": "x" }),
+            ),
+            ToolGuardDecision::Allow
+        );
+        run("conv-alarm", "git push origin team/x");
+
+        let blockers = reg.night_duty("team-1").unwrap().blockers;
+        assert_eq!(blockers.len(), 2);
+        assert_eq!(blockers[0].kind, TeamNightBlockerKind::Command);
+        assert_eq!((blockers[0].slot_id.as_str(), blockers[0].count), ("slot-alarm", 2));
+        assert_eq!(blockers[1].kind, TeamNightBlockerKind::Write);
+
+        // Ended, the guard is back to its day rules and the record stays readable.
+        let ended = reg.end_night_duty("team-1").unwrap();
+        assert!(ended.ended_at.is_some());
+        assert_eq!(run("conv-alarm", "git push"), ToolGuardDecision::Allow);
+        assert_eq!(reg.night_duty("team-1").unwrap().blockers.len(), 2);
+        assert!(reg.active_night_duty("team-1").is_none());
+    }
+
+    #[test]
+    fn moving_the_end_of_a_running_night_keeps_its_blockers() {
+        let reg = expert_team("E:/Proj-team", "E:/Proj/.woody", "E:/Proj/.woody/Chats/t/");
+        let until = now_ms() + 3_600_000;
+        reg.start_night_duty("team-1", until, None, Vec::new(), vec!["R1".into()]);
+        reg.check_tool_call(
+            "conv-alarm",
+            "E:/Proj-team",
+            "ExecCommand",
+            &json!({ "cmd": "npm install x" }),
+        );
+        let (duty, started) =
+            reg.start_night_duty("team-1", until + 60_000, Some("08:00".into()), Vec::new(), Vec::new());
+        assert!(!started);
+        assert_eq!(duty.until, until + 60_000);
+        assert_eq!(duty.requirements, vec!["R1".to_owned()]);
+        assert_eq!(duty.blockers.len(), 1);
+        // Questions are saved only while the night runs.
+        assert!(reg.save_night_question("team-1", "slot-lead", Vec::new()).is_some());
+        reg.end_night_duty("team-1");
+        assert!(reg.save_night_question("team-1", "slot-lead", Vec::new()).is_none());
     }
 
     #[test]

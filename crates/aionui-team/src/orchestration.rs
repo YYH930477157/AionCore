@@ -94,7 +94,7 @@ fn leading_req_regex() -> &'static Regex {
 fn verifier_name_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(verifier|review|reviewer|testing|tester|qa)\b|验证员|校验员|测试验证|代码审查")
+        Regex::new(r"(?i)\b(verifier|review|reviewer|testing|tester|qa)\b|验证员|校验员|复核员|检查员|审查员|测试验证|代码审查")
             .expect("valid verifier name regex")
     })
 }
@@ -142,8 +142,12 @@ pub fn strip_requirement_prefix(subject: &str) -> String {
     }
 }
 
+/// The built-in verifier, which stays a verifier whatever name the lead gives the member.
+pub const BUILTIN_VERIFIER_ID: &str = "woody-verifier";
+
 pub fn is_verifier_agent(agent: &TeamAgent) -> bool {
-    agent.role != TeammateRole::Lead && verifier_name_regex().is_match(&agent.name)
+    agent.role != TeammateRole::Lead
+        && (agent.assistant_id.as_deref() == Some(BUILTIN_VERIFIER_ID) || verifier_name_regex().is_match(&agent.name))
 }
 
 /// Renders a structured handoff into a concise, human- and LLM-readable mailbox message.
@@ -722,6 +726,52 @@ mod tests {
             created_at: 1000,
             updated_at: 2000,
         }
+    }
+
+    fn member(name: &str, assistant_id: Option<&str>, role: TeammateRole) -> TeamAgent {
+        TeamAgent {
+            slot_id: name.into(),
+            name: name.into(),
+            role,
+            conversation_id: String::new(),
+            backend: "aionrs".into(),
+            model: String::new(),
+            assistant_id: assistant_id.map(str::to_owned),
+            status: None,
+            conversation_type: None,
+            cli_path: None,
+            write_policy: None,
+        }
+    }
+
+    #[test]
+    fn the_built_in_verifier_counts_whatever_the_lead_names_it() {
+        // As a meter lead spawned it in a live night run.
+        assert!(is_verifier_agent(&member(
+            "复核员",
+            Some(BUILTIN_VERIFIER_ID),
+            TeammateRole::Teammate
+        )));
+        assert!(is_verifier_agent(&member(
+            "小李",
+            Some(BUILTIN_VERIFIER_ID),
+            TeammateRole::Teammate
+        )));
+        assert!(is_verifier_agent(&member("检查员", None, TeammateRole::Teammate)));
+    }
+
+    #[test]
+    fn experts_and_the_lead_are_not_verifiers() {
+        assert!(!is_verifier_agent(&member(
+            "告警专家",
+            Some("woody-alarm-expert"),
+            TeammateRole::Teammate
+        )));
+        assert!(!is_verifier_agent(&member(
+            "复核员",
+            Some(BUILTIN_VERIFIER_ID),
+            TeammateRole::Lead
+        )));
     }
 
     #[test]

@@ -16,8 +16,9 @@ use aionui_api_types::{
     SendTeamMessageRequest, SetConfigOptionRequest, SetConfigOptionResponse, SetModeRequest, SetModelRequest,
     SetTeamLeadRequest, TeamActivityPageResponse, TeamAgentResponse, TeamBatchState, TeamContextResetAvailability,
     TeamContextResetResponse, TeamGuardrails, TeamInterruptAgentResponse, TeamListResponse, TeamMailboxMessageResponse,
-    TeamRequirementReviewRequest, TeamResponse, TeamRunAckResponse, TeamRunStateResponse, TeamTaskResponse,
-    TeamUserQuestionResponse, TeamWithdrawMessageResponse,
+    TeamNightDuty, TeamNightDutyRequest, TeamRequirementReviewRequest, TeamResponse, TeamRunAckResponse,
+    TeamRunStateResponse, TeamTaskResponse, TeamUserQuestionResponse, TeamWithdrawMessageResponse,
+    TeamWorkspaceChangeRequest,
 };
 use aionui_auth::CurrentUser;
 use aionui_common::ApiError;
@@ -256,6 +257,11 @@ pub fn team_routes(state: TeamRouterState) -> Router {
         )
         .route("/api/teams/{id}/batches", get(list_batches))
         .route("/api/teams/{id}/requirements/{key}/review", post(review_requirement))
+        .route(
+            "/api/teams/{id}/night-duty",
+            get(get_night_duty).put(start_night_duty).delete(end_night_duty),
+        )
+        .route("/api/teams/{id}/workspace", axum::routing::patch(change_workspace))
         .route("/api/teams/{id}/onboarding/release", post(release_onboarding_barrier))
         .with_state(state)
 }
@@ -815,6 +821,51 @@ async fn review_requirement(
         .review_requirement(&user.id, &params.id, &params.key, req)
         .await?;
     Ok(Json(ApiResponse::success()))
+}
+
+/// The team's night duty, running or last ended (`null` before the first one).
+async fn get_night_duty(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<Option<TeamNightDuty>>>, ApiError> {
+    let duty = state.service.night_duty(&user.id, &id).await?;
+    Ok(Json(ApiResponse::ok(duty)))
+}
+
+/// Starts night duty (the lead gets the confirmed requirements that are not done), or moves the
+/// end of a running one.
+async fn start_night_duty(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    body: Result<Json<TeamNightDutyRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<TeamNightDuty>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    let duty = state.service.start_night_duty(&user.id, &id, req).await?;
+    Ok(Json(ApiResponse::ok(duty)))
+}
+
+/// Ends night duty and returns it with what blocked the members (`null` when there was none).
+async fn end_night_duty(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<Option<TeamNightDuty>>>, ApiError> {
+    let duty = state.service.end_night_duty(&user.id, &id).await?;
+    Ok(Json(ApiResponse::ok(duty)))
+}
+
+/// Moves the team to another folder, such as its own worktree; the session stops first.
+async fn change_workspace(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    body: Result<Json<TeamWorkspaceChangeRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<TeamResponse>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    let team = state.service.change_workspace(&user.id, &id, req).await?;
+    Ok(Json(ApiResponse::ok(team)))
 }
 
 async fn release_onboarding_barrier(

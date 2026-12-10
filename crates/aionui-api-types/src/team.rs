@@ -114,6 +114,9 @@ pub struct CreateTeamRequest {
     pub agents: Vec<TeamAgentInput>,
     #[serde(default)]
     pub workspace: Option<String>,
+    /// `shared` (the default) or `isolated`, when the client made the workspace a team worktree.
+    #[serde(default)]
+    pub workspace_mode: Option<String>,
     #[serde(default)]
     pub guardrails: Option<TeamGuardrails>,
 }
@@ -805,6 +808,9 @@ pub struct TeamResponse {
     pub name: String,
     #[serde(default)]
     pub workspace: String,
+    /// `shared` or `isolated` (the team works in its own worktree).
+    #[serde(default = "shared_workspace_mode")]
+    pub workspace_mode: String,
     #[serde(alias = "agents")]
     pub assistants: Vec<TeamAgentResponse>,
     #[serde(skip_serializing_if = "Option::is_none", alias = "lead_agent_id")]
@@ -813,6 +819,11 @@ pub struct TeamResponse {
     pub guardrails: Option<TeamGuardrails>,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
+}
+
+/// The workspace mode of a team record that does not say.
+pub fn shared_workspace_mode() -> String {
+    "shared".to_owned()
 }
 
 /// Type alias for team list responses.
@@ -1511,6 +1522,7 @@ mod tests {
             id: "team-1".into(),
             name: "Alpha".into(),
             workspace: "/workspace/team-1".into(),
+            workspace_mode: "shared".into(),
             assistants: vec![TeamAgentResponse {
                 slot_id: "slot-1".into(),
                 assistant_name: "Lead".into(),
@@ -1552,6 +1564,7 @@ mod tests {
             id: "team-2".into(),
             name: "Beta".into(),
             workspace: String::new(),
+            workspace_mode: "shared".into(),
             assistants: vec![],
             leader_assistant_id: None,
             guardrails: None,
@@ -1668,6 +1681,7 @@ mod tests {
             id: "team-1".into(),
             name: "Alpha".into(),
             workspace: "/workspace/team-1".into(),
+            workspace_mode: "shared".into(),
             assistants: vec![
                 TeamAgentResponse {
                     slot_id: "s1".into(),

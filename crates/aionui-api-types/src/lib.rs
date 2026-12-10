@@ -220,16 +220,16 @@ pub use team::{
     TeamSessionPhase, TeamSessionStatus, TeamSessionStatusPayload, TeamSlotBlockedReason, TeamSlotWorkChangedPayload,
     TeamSlotWorkPayload, TeamSlotWorkState, TeamTaskChange, TeamTaskChangedPayload, TeamTaskResponse,
     TeamUserQuestionResponse, TeamWithdrawMessageResponse, TeamWithdrawOutcome, TeammateMessagePayload,
-    assistant_mcp_binding_fingerprint,
+    assistant_mcp_binding_fingerprint, shared_workspace_mode,
 };
 pub use team_governance::{
     GrantSharedWriteRequest, ReleaseOnboardingBarrierRequest, TeamBatchState, TeamBatchStatus,
     TeamConfirmationExchange, TeamConfirmationRound, TeamGuardrailLevel, TeamGuardrailMetric, TeamGuardrailSource,
-    TeamGuardrailTriggeredPayload, TeamGuardrails, TeamHandoffStatus, TeamMemberWritePolicy,
-    TeamOnboardingBarrierState, TeamOnboardingBarrierStatus, TeamPolicyViolationOwner, TeamPolicyViolationPayload,
-    TeamPolicyViolationReason, TeamProtectedRegion, TeamRequirementDecision, TeamRequirementItem,
-    TeamRequirementReviewRequest, TeamRequirementStage, TeamStructuredHandoff, TeamWatchdogAlertKind,
-    TeamWatchdogAlertPayload,
+    TeamGuardrailTriggeredPayload, TeamGuardrails, TeamHandoffStatus, TeamMemberWritePolicy, TeamNightBlocker,
+    TeamNightBlockerKind, TeamNightDuty, TeamNightDutyRequest, TeamOnboardingBarrierState, TeamOnboardingBarrierStatus,
+    TeamPolicyViolationOwner, TeamPolicyViolationPayload, TeamPolicyViolationReason, TeamProtectedRegion,
+    TeamRequirementDecision, TeamRequirementItem, TeamRequirementReviewRequest, TeamRequirementStage,
+    TeamStructuredHandoff, TeamWatchdogAlertKind, TeamWatchdogAlertPayload, TeamWorkspaceChangeRequest,
 };
 pub use team_mcp::{TEAM_MCP_SERVER_NAME, TeamMcpStdioConfig};
 pub use team_tools::{

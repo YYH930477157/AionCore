@@ -164,6 +164,9 @@ pub struct Team {
     pub id: String,
     pub name: String,
     pub workspace: String,
+    /// `shared` or `isolated` (the team works in its own worktree).
+    #[serde(default = "aionui_api_types::shared_workspace_mode")]
+    pub workspace_mode: String,
     pub agents: Vec<TeamAgent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lead_agent_id: Option<String>,
@@ -303,6 +306,7 @@ impl Team {
             id: row.id.clone(),
             name: row.name.clone(),
             workspace: row.workspace.clone(),
+            workspace_mode: row.workspace_mode.clone(),
             agents,
             lead_agent_id: row.lead_agent_id.clone(),
             guardrails,
@@ -316,6 +320,7 @@ impl Team {
             id: self.id.clone(),
             name: self.name.clone(),
             workspace: self.workspace.clone(),
+            workspace_mode: self.workspace_mode.clone(),
             assistants: self.agents.iter().map(|a| a.to_response()).collect(),
             leader_assistant_id: self.lead_agent_id.clone(),
             guardrails: self.guardrails.clone(),
@@ -691,6 +696,7 @@ mod tests {
             id: "t1".into(),
             name: "Alpha".into(),
             workspace: "/workspace/team".into(),
+            workspace_mode: "shared".into(),
             agents: vec![TeamAgent {
                 slot_id: "s1".into(),
                 name: "Lead".into(),

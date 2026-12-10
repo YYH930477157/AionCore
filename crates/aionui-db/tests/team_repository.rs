@@ -266,6 +266,28 @@ async fn update_team_can_patch_workspace() {
 }
 
 #[tokio::test]
+async fn update_team_can_move_the_team_to_its_own_worktree() {
+    let (repo, _db) = repo().await;
+    repo.create_team(&make_team("t1", "Team")).await.unwrap();
+
+    repo.update_team(
+        "system_default_user",
+        "t1",
+        &UpdateTeamParams {
+            workspace: Some("E:/Proj-team".into()),
+            workspace_mode: Some("isolated".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let updated = repo.get_team("system_default_user", "t1").await.unwrap().unwrap();
+    assert_eq!(updated.workspace, "E:/Proj-team");
+    assert_eq!(updated.workspace_mode, "isolated");
+}
+
+#[tokio::test]
 async fn update_team_can_patch_session_mode() {
     let (repo, _db) = repo().await;
     repo.create_team(&make_team("t1", "Team")).await.unwrap();
