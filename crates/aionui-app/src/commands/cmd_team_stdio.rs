@@ -188,6 +188,8 @@ struct TaskCreateParams {
     /// evaluate: a read-only evaluation of a change before it is planned; it changes no file and
     /// does not count as rework, and the engine refuses its owner's changes to project files while
     /// all its open tasks are evaluations. Never put the change itself in an evaluation task.
+    /// verify: a verification task checking one requirement's change before it is marked done; a
+    /// changes_requested handoff completes the verification task while holding downstream tasks.
     /// Leave it out for other tasks.
     #[serde(default)]
     kind: Option<String>,

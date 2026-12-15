@@ -89,7 +89,7 @@ pub struct TaskCreateInput {
     pub blocked_by: Option<Vec<String>>,
     #[serde(default)]
     pub requirement_key: Option<String>,
-    /// `evaluate` for a read-only evaluation task.
+    /// `evaluate` for a read-only evaluation task, or `verify` for a verification task.
     #[serde(default)]
     pub kind: Option<String>,
     #[serde(default)]

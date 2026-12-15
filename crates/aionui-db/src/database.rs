@@ -1243,4 +1243,86 @@ mod tests {
         let err = std::io::Error::new(std::io::ErrorKind::NotFound, "missing file");
         assert!(!is_retryable_startup_file_error(&err));
     }
+
+    #[tokio::test]
+    async fn migration_050_leaves_existing_teams_on_message_protocol() {
+        use crate::models::TeamRow;
+        use crate::repository::{ITeamRepository, SqliteTeamRepository};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-teams.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+                    version BIGINT PRIMARY KEY,
+                    description TEXT NOT NULL,
+                    installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    success BOOLEAN NOT NULL,
+                    checksum BLOB NOT NULL,
+                    execution_time BIGINT NOT NULL
+                );",
+            )
+            .unwrap();
+            for migration in DB_MIGRATOR.iter().filter(|m| m.version < 50) {
+                conn.execute_batch(&migration.sql).unwrap();
+                conn.execute(
+                    "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+                     VALUES (?1, ?2, 1, ?3, 0)",
+                    rusqlite::params![migration.version, &*migration.description, &*migration.checksum],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT OR IGNORE INTO users (id, username, password_hash, created_at, updated_at)
+                 VALUES ('system_default_user', 'admin', '', 0, 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO teams (id, user_id, name, workspace, workspace_mode, agents, created_at, updated_at)
+                 VALUES ('legacy-team', 'system_default_user', 'Legacy Team', '/tmp/ws', 'shared', '[]', 100, 100)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = init_database(&path).await.unwrap();
+        let repo = SqliteTeamRepository::new(db.pool().clone());
+
+        let legacy = repo
+            .get_team("system_default_user", "legacy-team")
+            .await
+            .unwrap()
+            .expect("pre-migration team must survive migration 050");
+        assert_eq!(legacy.report_protocol, "message");
+
+        let new_row = TeamRow {
+            id: "handoff-team".into(),
+            user_id: "system_default_user".into(),
+            name: "Handoff Team".into(),
+            workspace: "/tmp/ws".into(),
+            workspace_mode: "shared".into(),
+            agents: "[]".into(),
+            lead_agent_id: None,
+            session_mode: None,
+            agents_version: "1.0.1".into(),
+            created_at: 200,
+            updated_at: 200,
+            project_id: None,
+            folder_id: None,
+            guardrails_json: None,
+            report_protocol: "handoff".into(),
+        };
+        repo.create_team(&new_row).await.unwrap();
+
+        let loaded = repo
+            .get_team("system_default_user", "handoff-team")
+            .await
+            .unwrap()
+            .expect("created team must be persisted");
+        assert_eq!(loaded.report_protocol, "handoff");
+
+        db.close().await;
+    }
 }

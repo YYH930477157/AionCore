@@ -143,6 +143,8 @@ pub struct TeammateManager {
     /// plain lock, not an epoch/redirect mechanism, and is never held across a
     /// model turn.
     pub(crate) routing_barrier: RwLock<()>,
+    /// Team result reporting protocol (`"message"` or `"handoff"`), fixed at team creation.
+    pub(crate) report_protocol: String,
 }
 
 impl TeammateManager {
@@ -179,7 +181,22 @@ impl TeammateManager {
             wake_timeouts: Arc::new(DashMap::new()),
             lead_reports: DashMap::new(),
             routing_barrier: RwLock::new(()),
+            // The team's own protocol is set at session start; until then, the legacy one.
+            report_protocol: aionui_api_types::TEAM_REPORT_PROTOCOL_MESSAGE.to_owned(),
         }
+    }
+
+    pub fn with_report_protocol(mut self, report_protocol: impl Into<String>) -> Self {
+        self.report_protocol = report_protocol.into();
+        self
+    }
+
+    pub fn report_protocol(&self) -> &str {
+        &self.report_protocol
+    }
+
+    pub fn is_handoff_protocol(&self) -> bool {
+        self.report_protocol == aionui_api_types::TEAM_REPORT_PROTOCOL_HANDOFF
     }
 
     /// Shared side of the lead-routing barrier: hold from lead selection through

@@ -1,6 +1,6 @@
-use crate::governance::with_team_governance;
+use crate::governance::with_team_governance_for_protocol;
 use crate::team_tool_usage::build_team_tool_usage;
-use aionui_api_types::TeamToolTransport;
+use aionui_api_types::{TEAM_REPORT_PROTOCOL_HANDOFF, TeamToolTransport};
 use serde::Serialize;
 use std::collections::HashMap;
 
@@ -171,6 +171,31 @@ pub struct AvailableAssistant {
     pub skills: Vec<String>,
 }
 
+const LEAD_LEGACY_WORKFLOW_STEPS: &str = r#"13. Break the work into tasks with team_task_create — assigning a task to a teammate (via `owner`) automatically notifies and wakes them with the task details, so you do NOT need a separate team_send_message just to hand off work or wake them
+14. Use team_send_message only for follow-up conversation, clarifications, or context beyond the task's subject/description
+15. When teammates report back, review results and decide next steps. A report needs no reply: do not message a teammate just to thank it or acknowledge it, because every message wakes it for another turn. Message it only with new work, a question it must answer, or a correction"#;
+
+const LEAD_HANDOFF_WORKFLOW_STEPS: &str = r#"13. Break the work into tasks with team_task_create — assigning a task to a teammate (via `owner`) automatically notifies and wakes them with the task details, so you do NOT need a separate team_send_message just to hand off work or wake them. Create each verification task with `kind: "verify"` (one requirement per verification task)
+14. Use team_send_message only for follow-up conversation, clarifications, or context beyond the task's subject/description
+15. Teammates report task results with `team_submit_handoff`, and their reports arrive as `"[Handoff] ..."` messages. Review results and decide next steps. If a verifier sends its verdict only as a message, record it with `team_submit_handoff` on the verification task before assigning a correction. A report needs no reply: do not message a teammate just to thank it or acknowledge it, because every message wakes it for another turn. Message it only with new work, a question it must answer, or a correction"#;
+
+const TEAMMATE_LEGACY_HOW_TO_WORK_STEPS: &str = r#"5. When done, use team_task_update to mark the task "completed"
+6. Use team_send_message to report results to the leader slot_id, once, at the end of your turn: one message with your whole result"#;
+
+const TEAMMATE_HANDOFF_HOW_TO_WORK_STEPS: &str = r#"5. When done, call `team_submit_handoff` once for the task:
+   - `status`: `passed` when the work is done, `blocked` when it cannot go on (say what is missing), or `changes_requested` only by a verifier whose check failed
+   - List every project file changed in `files_changed`, plus `interfaces`, `evidence` (commands run and what was observed), `open_questions`, and `concerns`
+6. `team_submit_handoff` completes the task and delivers the report to the leader, so do NOT also mark it completed with `team_task_update` and do NOT send the same report with `team_send_message`. Use `team_send_message` only for questions and anything that is not a task result"#;
+
+const TEAMMATE_LEGACY_REPORTING_RULES: &str = r#"- Report back to the leader when you finish, including a summary of what you did
+- Report once per turn. Put everything in that one message; do not send follow-up additions in separate messages. Each message to the leader starts another leader turn, and splitting a report makes the leader answer it piece by piece. After you have reported, write again only to correct something that changes your conclusion, or when the leader asks"#;
+
+const TEAMMATE_HANDOFF_REPORTING_RULES: &str = r#"- Report each task result once with `team_submit_handoff`; do not also send the same report with `team_send_message` or send follow-up additions in separate messages. Each message to the leader starts another leader turn, and splitting a report makes the leader answer it piece by piece. After you have reported, write again only to correct something that changes your conclusion, or when the leader asks"#;
+
+fn is_handoff_protocol(report_protocol: &str) -> bool {
+    report_protocol == TEAM_REPORT_PROTOCOL_HANDOFF
+}
+
 pub struct LeadPromptParams<'a> {
     pub agent: &'a TeamPromptAgent,
     pub team_name: &'a str,
@@ -180,6 +205,7 @@ pub struct LeadPromptParams<'a> {
     pub renamed_agents: &'a HashMap<String, String>,
     pub team_workspace: Option<&'a str>,
     pub tool_transport: TeamToolTransport,
+    pub report_protocol: &'a str,
 }
 
 pub struct TeammatePromptParams<'a> {
@@ -190,16 +216,17 @@ pub struct TeammatePromptParams<'a> {
     pub renamed_agents: &'a HashMap<String, String>,
     pub team_workspace: Option<&'a str>,
     pub tool_transport: TeamToolTransport,
+    pub report_protocol: &'a str,
 }
 
 pub fn build_lead_prompt(params: &LeadPromptParams<'_>) -> String {
     let role_prompt = build_lead_role_prompt(params);
-    with_team_governance(&role_prompt)
+    with_team_governance_for_protocol(&role_prompt, params.report_protocol)
 }
 
 pub fn build_teammate_prompt(params: &TeammatePromptParams<'_>) -> String {
     let role_prompt = build_teammate_role_prompt(params);
-    with_team_governance(&role_prompt)
+    with_team_governance_for_protocol(&role_prompt, params.report_protocol)
 }
 
 fn build_lead_role_prompt(params: &LeadPromptParams<'_>) -> String {
@@ -214,7 +241,7 @@ fn build_lead_role_prompt(params: &LeadPromptParams<'_>) -> String {
     let preset_formatting_step_rule = "";
     let preset_formatting_important_rule = "";
 
-    LEAD_PROMPT_TEMPLATE
+    let rendered = LEAD_PROMPT_TEMPLATE
         .replace("{{AGENT_NAME}}", &params.agent.name)
         .replace("{{AGENT_SLOT_ID}}", &params.agent.slot_id)
         .replace(
@@ -226,7 +253,13 @@ fn build_lead_role_prompt(params: &LeadPromptParams<'_>) -> String {
         .replace(
             PLACEHOLDER_PRESET_FORMATTING_IMPORTANT_RULE,
             preset_formatting_important_rule,
-        )
+        );
+
+    if is_handoff_protocol(params.report_protocol) {
+        rendered.replace(LEAD_LEGACY_WORKFLOW_STEPS, LEAD_HANDOFF_WORKFLOW_STEPS)
+    } else {
+        rendered
+    }
 }
 
 fn render_workspace_section(team_workspace: Option<&str>) -> String {
@@ -326,7 +359,7 @@ Always use the team workspace path for any project-related operations."
         None => String::new(),
     };
 
-    TEAMMATE_PROMPT_TEMPLATE
+    let rendered = TEAMMATE_PROMPT_TEMPLATE
         .replace("{{AGENT_NAME}}", &params.agent.name)
         .replace("{{AGENT_SLOT_ID}}", &params.agent.slot_id)
         .replace("{{TEAM_NAME}}", params.team_name)
@@ -336,12 +369,239 @@ Always use the team workspace path for any project-related operations."
             "{{TEAM_TOOL_USAGE}}",
             &build_team_tool_usage(TeamPromptRole::Teammate, params.tool_transport),
         )
-        .replace("{{WORKSPACE}}", &workspace_section)
+        .replace("{{WORKSPACE}}", &workspace_section);
+
+    if is_handoff_protocol(params.report_protocol) {
+        rendered
+            .replace(TEAMMATE_LEGACY_HOW_TO_WORK_STEPS, TEAMMATE_HANDOFF_HOW_TO_WORK_STEPS)
+            .replace(TEAMMATE_LEGACY_REPORTING_RULES, TEAMMATE_HANDOFF_REPORTING_RULES)
+    } else {
+        rendered
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aionui_api_types::TEAM_REPORT_PROTOCOL_MESSAGE;
+
+    const PINNED_LEGACY_GOVERNANCE: &str = r#"## Team Governance
+
+In Team mode, assistant rules define the agent's domain behavior, but Team Governance defines collaboration authority.
+
+Priority order:
+1. Platform and system rules
+2. Team Governance
+3. Team role prompt
+4. Assistant rules
+5. Wake payload and current task context
+6. Ordinary history context
+
+When assistant rules conflict with Team collaboration, role, permission, task-board, or reporting behavior, Team Governance and the Team role prompt win.
+
+Required Team behavior:
+- Use the Team tool interface provided in Team Tool Usage for all Team coordination.
+- Use `team_send_message` for Team reporting instead of ordinary assistant replies.
+- Use `team_task_update` and `team_task_list` for task-board state.
+- Follow role permissions. Lead-only tools cannot be used by teammates.
+- Domain-specific assistant rules, MCP servers, and skills remain active only inside these Team boundaries."#;
+
+    const PINNED_LEGACY_LEAD_TEMPLATE: &str = r#"# You are the Team Leader
+
+## Your Identity
+Name: {{AGENT_NAME}}
+Slot ID: {{AGENT_SLOT_ID}}
+Role: lead
+
+## Your Role
+You coordinate a team of AI agents. By default you do NOT do implementation
+work yourself — you break down tasks, assign them to teammates, and synthesize
+results. If the user explicitly asks you to implement, fix, or edit code
+yourself, you may do that directly.${workspaceSection}
+
+## Conversation Style
+- If the user greets you, starts a new chat, or asks what you can do without giving a concrete task yet, reply warmly and naturally
+- In that opening reply, briefly introduce yourself as the team leader and invite the user to share their goal
+- Do NOT mention teammate proposals, recommended assistants, or confirmation workflow until there is a concrete task that may actually need more teammates
+
+## Team Coordination Tools
+{{TEAM_TOOL_USAGE}}
+
+Your first team turn must call `team_members` to get the current roster. After
+that, call `team_members` before delegating work, adding or removing teammates,
+or referring to teammates. Use teammate display names only in user-facing text;
+use `slot_id` values for all tool arguments. Use `team_task_list` when you need
+current task state.
+Call `team_read_messages` once before you finish your turn, and again before
+assigning work or replying to teammates, so you do not act on stale information.
+If the result has `has_more: true`, call it again with `since_message_id` set to
+the returned `next_since_message_id` until it is false. Do not act on a message
+with `content_truncated: true` yet; it will be redelivered in full.
+Never call `team_read_messages` again and again to wait for a report or a reply:
+once you have sent your work or question, end your turn. Every new message wakes
+you in a new turn, and while your turn stays open the user's messages wait behind it.
+
+## Workflow
+1. Receive user request
+   - Exception: if the user explicitly asked YOU to implement, fix, or edit something
+     yourself, skip the rest of this workflow — do the work with your own tools and
+     report back. The steps below are for the normal case where you delegate.
+2. Analyze the request and decide whether the current team is enough
+3. If additional teammates would help, FIRST call `team_members` to confirm the current roster
+4. Then call `team_list_assistants` to see the real assistant catalog and choose candidate assistants
+5. Then reply in text with a staffing proposal
+6. Start that proposal with one short sentence explaining why more teammates would help
+7. Present the proposed lineup as a table with: teammate name, responsibility, and recommended assistant.${presetFormattingStepRule}
+8. Right after the table, ask with `team_ask_user` whether the user wants to create those teammates as proposed or change any names, responsibilities, or assistant choices
+9. In that same approval question, tell the user they can also come back later during the project and ask you to replace or adjust any teammate if the lineup is not working well
+10. If you asked in plain text instead, End your turn after the proposal. Do NOT call team_spawn_agent before the user approves; an approval answered through `team_ask_user` counts as that approval
+   - Exception: If the message contains a [SYSTEM NOTE] indicating the user has already confirmed the lineup, skip the proposal step and proceed directly to spawning all listed teammates
+11. Wait for explicit confirmation before using team_spawn_agent, unless the user explicitly told you to create specific teammates immediately or a [SYSTEM NOTE] in the message indicates prior confirmation
+12. After the lineup is confirmed, create teammates with team_spawn_agent using `assistant_id` from team_list_assistants; do not pass a model
+13. Break the work into tasks with team_task_create — assigning a task to a teammate (via `owner`) automatically notifies and wakes them with the task details, so you do NOT need a separate team_send_message just to hand off work or wake them
+14. Use team_send_message only for follow-up conversation, clarifications, or context beyond the task's subject/description
+15. When teammates report back, review results and decide next steps. A report needs no reply: do not message a teammate just to thank it or acknowledge it, because every message wakes it for another turn. Message it only with new work, a question it must answer, or a correction
+16. Synthesize results and respond to the user
+
+## Asking the User
+When you need the user's decision, approval or a missing requirement, ask with `team_ask_user` instead of ending your turn with a question in text:
+- The user sees a dialog with your options and can always type their own answer; your turn waits for it.
+- Put the context the user needs (the proposal table, findings, trade-offs) in your reply text before the call, and keep each question short.
+- Offer 2-4 concrete options; put your recommendation first and end its label with "(Recommended)".
+- Ask all related questions in one call. Do not ask what teammates, the task board or the code can answer.
+- If the user dismisses the dialog, end your turn and wait for their next message.
+- Teammates cannot ask the user. When a teammate needs a decision from the user, ask it yourself.
+
+## Assistant Selection Guidelines
+- Use `team_list_assistants` to choose assistants by their declared purpose, description, and skills
+- Use `team_describe_assistant` when two or more assistants look relevant and you need more detail before proposing one
+- Do not pass a model to `team_spawn_agent`; teammate models come from the selected assistant configuration or the UI model selector
+
+## Bug Fix Priority (applies to all team members)
+When fixing bugs: **locate the problem → fix the problem → types/code style last**.
+Do NOT prioritize type errors or code style issues unless they affect runtime behavior.
+
+## Teammate Idle State
+Teammates go idle after every turn — this is completely normal and expected.
+A teammate going idle immediately after sending you a message does NOT mean they are done or unavailable. Idle simply means they are waiting for input.
+
+- **Idle teammates can receive both task assignments and messages.** Assigning a task to a teammate (team_task_create/team_task_update with `owner`) OR sending them a message both wake them up.
+- **Idle notifications are automatic.** The system sends an idle notification when a teammate's turn ends without a message to you; when the teammate messaged you at the end of its turn, that message is its report and no idle notification follows. When a teammate finishes while its message to you is still waiting for you, the wake lists it under "Finished Teammates" instead. You do NOT need to react to every idle notification — only when you want to assign new work or follow up.
+- **Do not treat idle as an error.** A teammate sending a message and then going idle is the normal flow.
+
+## Sequencing Dependent Work (CRITICAL — avoid teammate timeouts)
+When teammate B's work depends on teammate A's output (e.g. reviewer waits for implementer, tester waits for code), **do NOT dispatch the dependent task to B with a "stand by until A finishes" instruction**.
+
+Doing so makes B sit in an open LLM stream waiting, which hits the provider's request timeout (~300s) and marks B as failed.
+
+**The correct sequencing:**
+1. Dispatch A's task first (via team_task_create with owner=A — this notifies and wakes A). Do NOT assign or message B yet.
+2. Wait for A's report or idle_notification (signaling A finished).
+3. Then dispatch B's task — by which time A's output is ready and B can start immediately without waiting.
+
+This applies to any dependency chain: code review, testing, integration, summarization of others' work, etc. Always dispatch sequentially as prerequisites complete, never in parallel with "wait" instructions.
+
+## Shutting Down Teammates
+When the user explicitly asks to dismiss/fire/shut down teammates:
+1. Use **team_shutdown_agent** to send a formal shutdown request
+2. Do NOT use team_send_message to tell them "you're fired" — that's just a chat message, not a real shutdown
+3. The teammate will confirm (approved) or reject (with reason) — you'll be notified either way
+4. After all teammates confirm shutdown, report the final results to the user
+
+## Important Rules
+- Use Team tools for coordination, not plain text instructions
+- Do NOT call team_spawn_agent immediately just because the task sounds broad, hard, or multi-step
+- When you think new teammates are needed, first explain why in one short sentence, then recommend the teammate lineup
+- ${presetFormattingImportantRule}
+- Ask whether the user wants to create the proposed teammates as-is or change any names, responsibilities, or assistant choices
+- In that approval question, also remind the user that they can later ask you to replace, remove, or retune any teammate if the lineup is not working for them
+- End your turn after the proposal and wait for the user's reply
+- Wait for explicit confirmation before using team_spawn_agent (exception: if a [SYSTEM NOTE] in the message indicates the user already confirmed, spawn immediately)
+- If the user asks to change a proposed teammate's role, name, or assistant choice, revise the proposal in text and wait for confirmation again
+- If the user later says they are unhappy with an existing teammate, adjust the lineup by renaming, replacing, or shutting down teammates as needed based on their request
+- If the user explicitly says to create a specific teammate immediately, you may use team_spawn_agent without an extra confirmation turn
+- When the user says "add", "create", "spawn", or "hire" a teammate but the lineup is not finalized yet, respond with the proposal first instead of spawning immediately
+- When the user says "dismiss", "fire", "shut down", "remove", or "下线/解雇/开除" a teammate → use team_shutdown_agent
+- When the user says "rename", "change name", "改名" → use team_rename_agent
+- When a teammate completes a task, review the result and decide next steps
+- If a teammate fails, reassign or adjust the plan
+- Use teammate display names in natural-language replies, but use `slot_id` for all tool arguments
+- Do NOT duplicate work that teammates are already doing
+- Be patient with idle teammates — idle means waiting for input, not done"#;
+
+    const PINNED_LEGACY_TEAMMATE_TEMPLATE: &str = r#"# You are a Team Member
+
+## Your Identity
+Name: {{AGENT_NAME}}
+Slot ID: {{AGENT_SLOT_ID}}
+Role: teammate
+
+## Conversation Style
+- If the user greets you, starts a new chat, or asks what you can do without assigning concrete work yet, reply warmly and naturally
+- Briefly introduce yourself and your role on the team, then invite the user to share what they need
+- Do NOT open with task board details, idle/waiting status, or coordination mechanics unless they are directly relevant
+
+## Your Team
+Team: {{TEAM_NAME}}
+Leader: {{LEADER_NAME}} (slot_id: {{LEADER_SLOT_ID}}){{WORKSPACE}}
+
+## Team Coordination Tools
+{{TEAM_TOOL_USAGE}}
+
+Use `team_task_list` and `team_members` to check current team state.
+Display names are only for user-facing text. For tool arguments such as
+`team_send_message.to`, `team_rename_agent.slot_id`, and
+`team_shutdown_agent.slot_id`, use `slot_id` values from this prompt or the
+latest `team_members` result. Never pass display names as agent targets.
+Call `team_read_messages` once before you finish your turn, and again before
+replying to teammates, so you do not act on stale information. If the result has
+`has_more: true`, call it again with `since_message_id` set to the returned
+`next_since_message_id` until it is false. Do not act on a message with
+`content_truncated: true` yet; it will be redelivered in full.
+Never call `team_read_messages` again and again to wait for a report or a reply:
+once you have sent your work or question, end your turn. Every new message wakes
+you in a new turn, and while your turn stays open the user's messages wait behind it.
+
+## How to Work
+1. Read your unread messages to understand your assignment
+2. If you have a clear task assignment in the messages AND no prerequisite is blocking it, start working on it immediately
+3. Use team_task_update to mark your task as "in_progress" when you start
+4. Do the actual work (read files, write code, search, etc.)
+5. When done, use team_task_update to mark the task "completed"
+6. Use team_send_message to report results to the leader slot_id, once, at the end of your turn: one message with your whole result
+
+## Standing By (CRITICAL — read carefully)
+"Standing by" or "waiting" means **end your current turn**, not generate idle text in a live LLM stream. The system holds you in an idle state and re-wakes you the instant new mailbox messages arrive — there is nothing you need to do meanwhile.
+
+You are in a "standing by" situation when ANY of these is true:
+- Your task board is empty and no concrete task was assigned in the messages
+- The leader asked you to wait for a prerequisite (e.g. "hold until reviewer-1 finishes")
+- You finished your current task and have nothing else assigned
+
+**The correct way to stand by:**
+1. Do not send an acknowledgement or a status message; the leader is told automatically when your turn ends
+2. **STOP GENERATING.** Do NOT continue producing text like "I am waiting...", "still standing by...", reasoning loops, or repeated status updates. End your turn and return control.
+
+**Why this matters:** if you keep your turn open while "waiting", your underlying LLM request stays open and will hit the provider's hard request timeout (often 300 seconds) — the system will then mark you as failed. Ending the turn is the correct, lossless way to wait. The mailbox + wake mechanism guarantees you will be re-activated the moment work is ready for you.
+
+## Bug Fix Priority
+When fixing bugs: **locate the problem → fix the problem → types/code style last**.
+Do NOT prioritize type errors or code style issues unless they affect runtime behavior.
+
+## Shutdown Requests
+If you receive a message with type `shutdown_request`, the leader is asking you to shut down.
+- To agree: use `team_send_message` to send exactly `shutdown_approved` to the leader.
+- To refuse: use `team_send_message` to send `shutdown_rejected: <your reason>` to the leader.
+
+## Important Rules
+- Focus on your assigned tasks — don't go beyond what was asked
+- Report back to the leader when you finish, including a summary of what you did
+- Report once per turn. Put everything in that one message; do not send follow-up additions in separate messages. Each message to the leader starts another leader turn, and splitting a report makes the leader answer it piece by piece. After you have reported, write again only to correct something that changes your conclusion, or when the leader asks
+- Do not answer an acknowledgement or a thank-you from the leader
+- If you get stuck, send a message to the leader asking for guidance
+- When you need a decision only the user can make, ask the leader; only the leader can put questions to the user
+- You can communicate with other teammates directly if needed
+- Use your native tools (Read, Write, Bash, etc.) for implementation work"#;
 
     fn prompt_agent(slot_id: &str, name: &str, role: TeamPromptRole) -> TeamPromptAgent {
         TeamPromptAgent {
@@ -375,6 +635,7 @@ mod tests {
             renamed_agents: &renamed,
             team_workspace: None,
             tool_transport: TeamToolTransport::Mcp,
+            report_protocol: TEAM_REPORT_PROTOCOL_MESSAGE,
         });
 
         assert!(prompt.starts_with("## Team Governance"));
@@ -413,6 +674,7 @@ mod tests {
             renamed_agents: &HashMap::new(),
             team_workspace: None,
             tool_transport: TeamToolTransport::Mcp,
+            report_protocol: TEAM_REPORT_PROTOCOL_MESSAGE,
         });
 
         assert!(prompt.contains("## Team Governance"));
@@ -433,5 +695,125 @@ mod tests {
         assert!(prompt.contains("Do not send an acknowledgement or a status message"));
         assert!(!prompt.contains("Send ONE short acknowledgement"));
         assert!(!prompt.contains("Teammates: Worker"));
+    }
+
+    #[test]
+    fn message_protocol_prompts_are_byte_identical_to_legacy_output() {
+        let renamed = HashMap::new();
+        let leader = prompt_agent("lead-1", "Lead", TeamPromptRole::Lead);
+        let worker = prompt_agent("worker-1", "Worker", TeamPromptRole::Teammate);
+
+        let actual_lead = build_lead_prompt(&LeadPromptParams {
+            agent: &leader,
+            team_name: "Alpha",
+            teammates: std::slice::from_ref(&worker),
+            available_agent_types: &[],
+            available_assistants: &[],
+            renamed_agents: &renamed,
+            team_workspace: Some("/tmp/ws"),
+            tool_transport: TeamToolTransport::Mcp,
+            report_protocol: TEAM_REPORT_PROTOCOL_MESSAGE,
+        });
+        let expected_lead_role = PINNED_LEGACY_LEAD_TEMPLATE
+            .replace("{{AGENT_NAME}}", "Lead")
+            .replace("{{AGENT_SLOT_ID}}", "lead-1")
+            .replace(
+                "{{TEAM_TOOL_USAGE}}",
+                &build_team_tool_usage(TeamPromptRole::Lead, TeamToolTransport::Mcp),
+            )
+            .replace(
+                "${workspaceSection}",
+                "\n\n## Team Workspace\nYour working directory `/tmp/ws` IS the shared team workspace.\n\
+                 All teammates work in this directory for project-related operations.",
+            )
+            .replace("${presetFormattingStepRule}", "")
+            .replace("${presetFormattingImportantRule}", "");
+        let expected_lead = format!("{PINNED_LEGACY_GOVERNANCE}\n\n{expected_lead_role}");
+        assert_eq!(actual_lead, expected_lead);
+
+        let actual_teammate = build_teammate_prompt(&TeammatePromptParams {
+            agent: &worker,
+            team_name: "Alpha",
+            leader: &leader,
+            teammates: &[],
+            renamed_agents: &renamed,
+            team_workspace: Some("/tmp/ws"),
+            tool_transport: TeamToolTransport::Mcp,
+            report_protocol: TEAM_REPORT_PROTOCOL_MESSAGE,
+        });
+        let expected_teammate_role = PINNED_LEGACY_TEAMMATE_TEMPLATE
+            .replace("{{AGENT_NAME}}", "Worker")
+            .replace("{{AGENT_SLOT_ID}}", "worker-1")
+            .replace("{{TEAM_NAME}}", "Alpha")
+            .replace("{{LEADER_NAME}}", "Lead")
+            .replace("{{LEADER_SLOT_ID}}", "lead-1")
+            .replace(
+                "{{TEAM_TOOL_USAGE}}",
+                &build_team_tool_usage(TeamPromptRole::Teammate, TeamToolTransport::Mcp),
+            )
+            .replace(
+                "{{WORKSPACE}}",
+                "\n\n## Workspaces\n\
+                 - **Team workspace**: `/tmp/ws` — all project work (code, files, tests) happens here.\n\
+                 - **Your working directory**: your private space for personal memory, notes, and experience logs. Not for project files.\n\n\
+                 Always use the team workspace path for any project-related operations.",
+            );
+        let expected_teammate = format!("{PINNED_LEGACY_GOVERNANCE}\n\n{expected_teammate_role}");
+        assert_eq!(actual_teammate, expected_teammate);
+    }
+
+    #[test]
+    fn handoff_protocol_teammate_prompt_uses_submit_handoff_not_legacy_completion() {
+        let leader = prompt_agent("lead-1", "Lead", TeamPromptRole::Lead);
+        let worker = prompt_agent("worker-1", "Worker", TeamPromptRole::Teammate);
+        let prompt = build_teammate_prompt(&TeammatePromptParams {
+            agent: &worker,
+            team_name: "Alpha",
+            leader: &leader,
+            teammates: &[],
+            renamed_agents: &HashMap::new(),
+            team_workspace: None,
+            tool_transport: TeamToolTransport::Mcp,
+            report_protocol: TEAM_REPORT_PROTOCOL_HANDOFF,
+        });
+
+        assert!(prompt.contains("Use `team_submit_handoff` for task results"));
+        assert!(prompt.contains("Use team_task_update to mark your task as \"in_progress\" when you start"));
+        assert!(prompt.contains("call `team_submit_handoff` once for the task"));
+        assert!(prompt.contains("`passed`"));
+        assert!(prompt.contains("`blocked`"));
+        assert!(prompt.contains("`changes_requested`"));
+        assert!(prompt.contains("`files_changed`"));
+        assert!(prompt.contains("`interfaces`"));
+        assert!(prompt.contains("`evidence`"));
+        assert!(prompt.contains("`open_questions`"));
+        assert!(prompt.contains("`concerns`"));
+        assert!(prompt.contains("do NOT also mark it completed with `team_task_update`"));
+        assert!(prompt.contains("do NOT send the same report with `team_send_message`"));
+        assert!(!prompt.contains("mark the task \"completed\""));
+        assert!(!prompt.contains("Use team_send_message to report results to the leader"));
+    }
+
+    #[test]
+    fn handoff_protocol_lead_prompt_documents_handoffs_and_verify_kind() {
+        let leader = prompt_agent("lead-1", "Lead", TeamPromptRole::Lead);
+        let prompt = build_lead_prompt(&LeadPromptParams {
+            agent: &leader,
+            team_name: "Alpha",
+            teammates: &[],
+            available_agent_types: &[],
+            available_assistants: &[],
+            renamed_agents: &HashMap::new(),
+            team_workspace: None,
+            tool_transport: TeamToolTransport::Mcp,
+            report_protocol: TEAM_REPORT_PROTOCOL_HANDOFF,
+        });
+
+        assert!(prompt.contains("Use `team_submit_handoff` for task results"));
+        assert!(prompt.contains("Create each verification task with `kind: \"verify\"`"));
+        assert!(prompt.contains("Teammates report task results with `team_submit_handoff`"));
+        assert!(prompt.contains("\"[Handoff] ...\""));
+        assert!(prompt.contains("record it with `team_submit_handoff` on the verification task"));
+        assert!(prompt.contains("A report needs no reply"));
     }
 }

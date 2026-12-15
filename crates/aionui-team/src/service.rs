@@ -860,6 +860,17 @@ impl TeamSessionService {
                 ));
             }
         };
+        let report_protocol = match req.report_protocol.as_deref().map(str::trim) {
+            None | Some("") | Some(aionui_api_types::TEAM_REPORT_PROTOCOL_HANDOFF) => {
+                aionui_api_types::TEAM_REPORT_PROTOCOL_HANDOFF
+            }
+            Some(aionui_api_types::TEAM_REPORT_PROTOCOL_MESSAGE) => aionui_api_types::TEAM_REPORT_PROTOCOL_MESSAGE,
+            Some(_) => {
+                return Err(TeamError::InvalidRequest(
+                    "report_protocol must be message or handoff".into(),
+                ));
+            }
+        };
 
         let team_id = generate_id();
         let now = now_ms();
@@ -900,6 +911,7 @@ impl TeamSessionService {
             project_id,
             folder_id,
             guardrails_json,
+            report_protocol: report_protocol.into(),
         };
         self.repo.create_team(&row).await?;
 
@@ -911,6 +923,7 @@ impl TeamSessionService {
             agents,
             lead_agent_id,
             guardrails,
+            report_protocol: report_protocol.into(),
             created_at: now,
             updated_at: now,
         };
@@ -4322,6 +4335,7 @@ mod tests {
             ],
             workspace: None,
             guardrails: None,
+            report_protocol: None,
         }
     }
 
@@ -6228,5 +6242,56 @@ mod tests {
             .expect_err("team config options must reject cross-user access");
 
         assert!(matches!(err, crate::error::TeamError::TeamNotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn create_team_defaults_report_protocol_to_handoff_and_accepts_message() {
+        let (svc, repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+
+        let default_team = svc
+            .create_team("user-test", single_agent_team_request("Default Handoff"))
+            .await
+            .unwrap();
+        assert_eq!(default_team.report_protocol, "handoff");
+        let stored_default = repo
+            .get_team("user-test", &default_team.id)
+            .await
+            .unwrap()
+            .expect("default team stored");
+        assert_eq!(stored_default.report_protocol, "handoff");
+
+        let mut msg_req = single_agent_team_request("Explicit Message");
+        msg_req.report_protocol = Some("message".into());
+        let msg_team = svc.create_team("user-test", msg_req).await.unwrap();
+        assert_eq!(msg_team.report_protocol, "message");
+        let stored_msg = repo
+            .get_team("user-test", &msg_team.id)
+            .await
+            .unwrap()
+            .expect("message team stored");
+        assert_eq!(stored_msg.report_protocol, "message");
+
+        let mut handoff_req = single_agent_team_request("Explicit Handoff");
+        handoff_req.report_protocol = Some("handoff".into());
+        let handoff_team = svc.create_team("user-test", handoff_req).await.unwrap();
+        assert_eq!(handoff_team.report_protocol, "handoff");
+    }
+
+    #[tokio::test]
+    async fn create_team_rejects_invalid_report_protocol() {
+        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let mut req = single_agent_team_request("Invalid Protocol");
+        req.report_protocol = Some("webhook".into());
+
+        let err = svc
+            .create_team("user-test", req)
+            .await
+            .expect_err("unknown report_protocol must be rejected");
+        match err {
+            crate::error::TeamError::InvalidRequest(msg) => {
+                assert_eq!(msg, "report_protocol must be message or handoff");
+            }
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
     }
 }

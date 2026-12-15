@@ -68,6 +68,7 @@ impl ITeamRepository for MockTeamRepo {
             project_id: None,
             folder_id: None,
             guardrails_json: None,
+            report_protocol: aionui_api_types::TEAM_REPORT_PROTOCOL_HANDOFF.to_owned(),
         }))
     }
     async fn update_team(&self, _user_id: &str, _id: &str, _p: &UpdateTeamParams) -> Result<(), DbError> {
@@ -1884,6 +1885,7 @@ pub(crate) mod workspace_harness {
             }],
             workspace: None,
             guardrails: None,
+            report_protocol: None,
         }
     }
 }

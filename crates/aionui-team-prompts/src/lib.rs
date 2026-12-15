@@ -3,7 +3,7 @@ pub mod role_prompt;
 pub mod team_tool_usage;
 pub mod tools;
 
-pub use governance::{TEAM_GOVERNANCE_PROMPT, with_team_governance};
+pub use governance::{TEAM_GOVERNANCE_PROMPT, with_team_governance, with_team_governance_for_protocol};
 pub use role_prompt::{
     AvailableAgentType, AvailableAssistant, LeadPromptParams, TeamPromptAgent, TeamPromptRole, TeammatePromptParams,
     build_lead_prompt, build_teammate_prompt,

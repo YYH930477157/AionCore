@@ -422,7 +422,7 @@ fn tool_specs() -> Vec<TeamToolSpec> {
                     "owner": { "type": "string", "description": "Owning agent slotId" },
                     "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Task IDs this task depends on" },
                     "requirement_key": { "type": "string", "description": "Optional Convoy requirement key (e.g. R1, R2)" },
-                    "kind": { "type": "string", "enum": ["evaluate"], "description": "evaluate: a read-only evaluation of a change before it is planned; it changes no file and does not count as rework, and the engine refuses its owner's changes to project files while all its open tasks are evaluations. Never put the change itself in an evaluation task. Leave it out for other tasks" },
+                    "kind": { "type": "string", "enum": ["evaluate", "verify"], "description": "evaluate: a read-only evaluation of a change before it is planned; it changes no file and does not count as rework, and the engine refuses its owner's changes to project files while all its open tasks are evaluations. Never put the change itself in an evaluation task. verify: a verification task checking one requirement's change before it is marked done; a changes_requested handoff completes the verification task while holding downstream tasks. Leave it out for other tasks" },
                     "batch_id": { "type": "string", "description": "Optional Convoy batch ID" },
                     "resource_locks": { "type": "array", "items": { "type": "string" }, "description": "Optional exclusive resource locks required (e.g. hardware:serial)" }
                 },
@@ -798,5 +798,15 @@ mod tests {
         let required = descriptor.input_schema["required"].as_array().unwrap();
         assert!(required.contains(&json!("name")));
         assert!(required.contains(&json!("assistant_id")));
+    }
+
+    #[test]
+    fn task_create_kind_schema_lists_evaluate_and_verify() {
+        let descriptor = team_tool_descriptor("team_task_create").expect("task create descriptor");
+        let kind = &descriptor.input_schema["properties"]["kind"];
+        assert_eq!(kind["enum"], json!(["evaluate", "verify"]));
+        let desc = kind["description"].as_str().expect("kind description");
+        assert!(desc.contains("evaluate:"));
+        assert!(desc.contains("verify:"));
     }
 }

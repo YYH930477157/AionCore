@@ -11,7 +11,7 @@
 //! task of the requirement, so members work from the user's own words. When the change is done,
 //! the user accepts it or sends it back for changes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use aionui_api_types::{
     TeamConfirmationExchange, TeamConfirmationRound, TeamQuestionPrompt, TeamRequirementDecision, TeamRequirementItem,
@@ -204,9 +204,14 @@ pub struct GateState {
     pub rework_limit: Option<u32>,
     /// Whether the team has a verifier, whose pass a requirement needs to be done.
     pub has_verifier: bool,
+    /// Requirements that have at least one `verify`-kind task, even without a verifier agent.
+    pub verified_requirements: HashSet<String>,
 }
 
 impl GateState {
+    fn has_verifier_for(&self, key: &str) -> bool {
+        self.has_verifier || self.verified_requirements.contains(key)
+    }
     /// The next requirement number no task and no confirmation uses yet.
     pub fn next_free_key(&self) -> String {
         let highest = self
@@ -449,7 +454,7 @@ pub fn check_task_gate(state: &GateState, keys: &[String]) -> Result<(), String>
     for key in keys {
         if state.is_finished(key) {
             let accepted = state.confirmations.get(key).is_some_and(|c| c.accepted_at.is_some());
-            let verdict_hint = if accepted || !state.has_verifier {
+            let verdict_hint = if accepted || !state.has_verifier_for(key) {
                 ""
             } else {
                 " If the verifier asked for changes only in a message, record that verdict first: call \
@@ -505,6 +510,12 @@ async fn load_gate_state(
     } else {
         None
     };
+    let verified_requirements = tasks
+        .iter()
+        .filter(|task| task.status != TaskStatus::Deleted)
+        .filter(|task| TeamTaskOrchestrationMeta::from_metadata(task.metadata.as_ref()).is_verification())
+        .flat_map(extract_task_requirement_keys)
+        .collect();
     Ok(GateState {
         confirmations: rows
             .into_iter()
@@ -514,6 +525,7 @@ async fn load_gate_state(
         items: requirement_items_by_key(tasks, agents),
         rework_limit,
         has_verifier: agents.iter().any(is_verifier_agent),
+        verified_requirements,
     })
 }
 
@@ -585,9 +597,10 @@ pub fn unplanned_requirements(state: &GateState, tasks: &[TeamTask]) -> Vec<(Str
         {
             continue;
         }
-        let implemented = own
-            .iter()
-            .any(|task| !TeamTaskOrchestrationMeta::from_metadata(task.metadata.as_ref()).is_evaluation());
+        let implemented = own.iter().any(|task| {
+            let meta = TeamTaskOrchestrationMeta::from_metadata(task.metadata.as_ref());
+            !meta.is_evaluation() && !meta.is_verification()
+        });
         let rework_waiting = confirmation
             .reopened_at
             .is_some_and(|at| !own.iter().any(|task| task.created_at >= at));
@@ -691,7 +704,7 @@ pub fn review_refusal(state: &GateState, key: &str, decision: TeamRequirementDec
         return Some(format!("{key} has no tasks to review"));
     };
     (decision == TeamRequirementDecision::Accept && item.stage != TeamRequirementStage::Done).then(|| {
-        let missing = if state.has_verifier {
+        let missing = if state.has_verifier_for(key) {
             "no passing check covers its latest change"
         } else {
             "some of its tasks are still open or blocked"
@@ -909,6 +922,7 @@ mod tests {
             items: items.into_iter().map(|i| (i.key.clone(), i)).collect(),
             rework_limit,
             has_verifier: true,
+            verified_requirements: HashSet::new(),
         }
     }
 
@@ -1357,5 +1371,35 @@ mod tests {
 
         assert!(changes_note("R1", Some(" 阈值再低一点 ")).contains("\"阈值再低一点\""));
         assert!(changes_note("R1", Some("  ")).contains("team_ask_user"));
+    }
+
+    #[test]
+    fn verify_kind_task_counts_as_having_a_verifier_without_verifier_agent() {
+        let verified_without_agent = GateState {
+            has_verifier: false,
+            verified_requirements: HashSet::from(["R1".to_owned()]),
+            ..state(
+                vec![confirmation("R1", 1, Some(5), 0)],
+                vec![item("R1", TeamRequirementStage::Done, 0)],
+                None,
+            )
+        };
+        let refusal = check_task_gate(&verified_without_agent, &keys(&["R1"])).unwrap_err();
+        assert!(
+            refusal.contains("team_submit_handoff on the verification task"),
+            "verify-kind requirement should get the verifier verdict hint: {refusal}"
+        );
+
+        let verifying_without_agent = GateState {
+            has_verifier: false,
+            verified_requirements: HashSet::from(["R1".to_owned()]),
+            ..state(Vec::new(), vec![item("R1", TeamRequirementStage::Verifying, 0)], None)
+        };
+        assert_eq!(
+            review_refusal(&verifying_without_agent, "R1", TeamRequirementDecision::Accept).as_deref(),
+            Some(
+                "R1 is not done yet: no passing check covers its latest change. Send it back for changes, or accept it anyway."
+            )
+        );
     }
 }

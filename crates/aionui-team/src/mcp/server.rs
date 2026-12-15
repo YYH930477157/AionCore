@@ -541,7 +541,9 @@ pub(crate) async fn dispatch_tool(
         }
         "team_spawn_agent" => exec_spawn_agent(arguments, service, team_id, caller_slot_id, caller_role).await,
         "team_task_create" => exec_task_create(arguments, scheduler, service, team_id, caller_slot_id).await,
-        "team_task_update" => exec_task_update(arguments, scheduler, service, team_id, caller_slot_id).await,
+        "team_task_update" => {
+            exec_task_update(arguments, scheduler, service, team_id, caller_slot_id, caller_role).await
+        }
         "team_task_list" => exec_task_list(arguments, scheduler).await,
         "team_submit_handoff" => {
             exec_submit_handoff(arguments, scheduler, service, team_id, caller_slot_id, caller_role).await
@@ -1274,9 +1276,12 @@ async fn exec_task_create(
         Some(kind) if kind.eq_ignore_ascii_case(crate::orchestration::TASK_KIND_EVALUATE) => {
             Some(crate::orchestration::TASK_KIND_EVALUATE.to_owned())
         }
+        Some(kind) if kind.eq_ignore_ascii_case(crate::orchestration::TASK_KIND_VERIFY) => {
+            Some(crate::orchestration::TASK_KIND_VERIFY.to_owned())
+        }
         Some(other) => {
             return Err(ToolCallError::guidance(format!(
-                "Invalid params: kind accepts only \"evaluate\", not \"{other}\"; leave it out for other tasks"
+                "Invalid params: kind accepts only \"evaluate\" or \"verify\", not \"{other}\"; leave it out for other tasks"
             )));
         }
     };
@@ -1344,9 +1349,23 @@ async fn exec_task_update(
     service: &Weak<TeamSessionService>,
     team_id: &str,
     caller_slot_id: &str,
+    caller_role: TeammateRole,
 ) -> Result<String, ToolCallError> {
     let mut input: TaskUpdateInput = serde_json::from_value(args.clone())
         .map_err(|e| ToolCallError::from_message(format!("Invalid params: {e}")))?;
+    let requested_completed = input
+        .status
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|status| status.eq_ignore_ascii_case("completed"));
+    if requested_completed && caller_role != TeammateRole::Lead && scheduler.is_handoff_protocol() {
+        return Err(ToolCallError::guidance(format!(
+            "Task {} was not changed: in this team, members finish tasks with `team_submit_handoff` instead of \
+             marking them completed with `team_task_update`. Call `team_submit_handoff` with task_id \"{}\", status \
+             \"passed\" (or \"blocked\" / \"changes_requested\" as fits), files_changed, and evidence.",
+            input.task_id, input.task_id
+        )));
+    }
     input.owner = resolve_task_owner(scheduler, input.owner.take()).await?;
     if input.owner.is_some()
         && let Some(svc) = service.upgrade()
@@ -1446,13 +1465,15 @@ async fn exec_submit_handoff(
     }
 
     // The verdict belongs to the task, so the lead can record it on the verifier's task.
+    let meta = crate::orchestration::TeamTaskOrchestrationMeta::from_metadata(existing.metadata.as_ref());
     let judged_slot = existing.owner.as_deref().unwrap_or(caller_slot_id);
-    let task_is_verification = scheduler
-        .get_agent(judged_slot)
-        .await
-        .map(|agent| crate::orchestration::is_verifier_agent(&agent))
-        .unwrap_or(false);
-    let previous = crate::orchestration::TeamTaskOrchestrationMeta::from_metadata(existing.metadata.as_ref()).handoff;
+    let task_is_verification = meta.is_verification()
+        || scheduler
+            .get_agent(judged_slot)
+            .await
+            .map(|agent| crate::orchestration::is_verifier_agent(&agent))
+            .unwrap_or(false);
+    let previous = meta.handoff;
     let was_completed = existing.status == TaskStatus::Completed;
 
     // A retry of the verdict already recorded changes nothing and reports nothing again.

@@ -15,6 +15,7 @@ impl TeamSessionService {
             assistants: agents,
             leader_assistant_id: team.lead_agent_id.clone(),
             guardrails: team.guardrails.clone(),
+            report_protocol: team.report_protocol.clone(),
             created_at: team.created_at,
             updated_at: team.updated_at,
         })

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use aionui_api_types::TeamToolTransport;
+use aionui_api_types::{TEAM_REPORT_PROTOCOL_MESSAGE, TeamToolTransport};
 
 mod wake_summary;
 
@@ -51,6 +51,24 @@ pub fn build_lead_prompt_for_transport(
     available_assistants: &[AvailableAssistant],
     tool_transport: TeamToolTransport,
 ) -> String {
+    build_lead_prompt_for_transport_and_protocol(
+        agent,
+        team_name,
+        members,
+        available_assistants,
+        tool_transport,
+        TEAM_REPORT_PROTOCOL_MESSAGE,
+    )
+}
+
+pub fn build_lead_prompt_for_transport_and_protocol(
+    agent: &TeamAgent,
+    team_name: &str,
+    members: &[TeamAgent],
+    available_assistants: &[AvailableAssistant],
+    tool_transport: TeamToolTransport,
+    report_protocol: &str,
+) -> String {
     let prompt_agent = to_prompt_agent(agent);
     let prompt_members: Vec<_> = members.iter().map(to_prompt_agent).collect();
     let renamed: HashMap<String, String> = HashMap::new();
@@ -64,6 +82,7 @@ pub fn build_lead_prompt_for_transport(
         renamed_agents: &renamed,
         team_workspace: None,
         tool_transport,
+        report_protocol,
     });
     format!("Team: \"{team_name}\"\n\n{body}")
 }
@@ -77,6 +96,22 @@ pub fn build_teammate_prompt_for_transport(
     team_name: &str,
     members: &[TeamAgent],
     tool_transport: TeamToolTransport,
+) -> String {
+    build_teammate_prompt_for_transport_and_protocol(
+        agent,
+        team_name,
+        members,
+        tool_transport,
+        TEAM_REPORT_PROTOCOL_MESSAGE,
+    )
+}
+
+pub fn build_teammate_prompt_for_transport_and_protocol(
+    agent: &TeamAgent,
+    team_name: &str,
+    members: &[TeamAgent],
+    tool_transport: TeamToolTransport,
+    report_protocol: &str,
 ) -> String {
     let prompt_agent = to_prompt_agent(agent);
     let prompt_members: Vec<_> = members.iter().map(to_prompt_agent).collect();
@@ -107,6 +142,7 @@ pub fn build_teammate_prompt_for_transport(
         renamed_agents: &renamed,
         team_workspace: None,
         tool_transport,
+        report_protocol,
     })
 }
 

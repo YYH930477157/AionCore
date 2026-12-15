@@ -23,7 +23,8 @@ use crate::types::{TaskStatus, TeamAgent, TeamTask, TeammateRole};
 pub struct TeamTaskOrchestrationMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requirement_key: Option<String>,
-    /// [`TASK_KIND_EVALUATE`] for a read-only evaluation before a change; `None` otherwise.
+    /// [`TASK_KIND_EVALUATE`] for a read-only evaluation before a change, [`TASK_KIND_VERIFY`]
+    /// for a verification task; `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,9 +47,18 @@ pub struct TeamTaskOrchestrationMeta {
 /// Task kind of a read-only evaluation: it changes no file and is not a correction round.
 pub const TASK_KIND_EVALUATE: &str = "evaluate";
 
+/// Task kind of a verification task: checks a requirement's change before it is marked done.
+pub const TASK_KIND_VERIFY: &str = "verify";
+
 impl TeamTaskOrchestrationMeta {
     pub fn is_evaluation(&self) -> bool {
         self.kind.as_deref() == Some(TASK_KIND_EVALUATE)
+    }
+
+    pub fn is_verification(&self) -> bool {
+        self.kind
+            .as_deref()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case(TASK_KIND_VERIFY))
     }
 
     pub fn from_metadata(metadata: Option<&Value>) -> Self {
@@ -182,6 +192,12 @@ pub const BUILTIN_VERIFIER_ID: &str = "woody-verifier";
 pub fn is_verifier_agent(agent: &TeamAgent) -> bool {
     agent.role != TeammateRole::Lead
         && (agent.assistant_id.as_deref() == Some(BUILTIN_VERIFIER_ID) || verifier_name_regex().is_match(&agent.name))
+}
+
+/// A task is a verification task when its owner is a verifier agent or its `kind` is `verify`.
+pub fn is_verification_task(task: &TeamTask, verifier_slots: &BTreeSet<&str>) -> bool {
+    task.owner.as_deref().is_some_and(|slot| verifier_slots.contains(slot))
+        || TeamTaskOrchestrationMeta::from_metadata(task.metadata.as_ref()).is_verification()
 }
 
 /// Renders a structured handoff into a concise, human- and LLM-readable mailbox message.
@@ -417,7 +433,8 @@ pub async fn sync_team_batches(
 /// evaluation, and not the lead's own bookkeeping.
 fn is_work_task(task: &TeamTask, leader_slots: &BTreeSet<&str>, verifier_slots: &BTreeSet<&str>) -> bool {
     let owner = task.owner.as_deref();
-    !owner.is_some_and(|slot| verifier_slots.contains(slot) || leader_slots.contains(slot))
+    !is_verification_task(task, verifier_slots)
+        && !owner.is_some_and(|slot| leader_slots.contains(slot))
         && !TeamTaskOrchestrationMeta::from_metadata(task.metadata.as_ref()).is_evaluation()
 }
 
@@ -514,7 +531,7 @@ fn build_requirement_item(
         for lock in meta.resource_locks {
             locks.insert(lock);
         }
-        let is_verifier = task.owner.as_deref().is_some_and(|slot| verifier_slots.contains(slot));
+        let is_verifier = is_verification_task(task, verifier_slots);
 
         if let Some(owner) = task.owner.as_deref() {
             if !owners.iter().any(|existing| existing == owner) {
@@ -621,7 +638,7 @@ fn build_requirement_item(
     {
         TeamRequirementStage::Verifying
     } else if tasks.iter().all(|t| t.status == TaskStatus::Completed) {
-        if has_verifier && !impl_tasks.is_empty() && !has_current_verification {
+        if (has_verifier || !verifier_tasks.is_empty()) && !impl_tasks.is_empty() && !has_current_verification {
             TeamRequirementStage::Verifying
         } else {
             TeamRequirementStage::Done
@@ -630,10 +647,13 @@ fn build_requirement_item(
         TeamRequirementStage::Implementing
     };
 
-    // Name the card after the change, not the evaluation that came before it.
+    // Name the card after the change, not an evaluation or verification task.
     let title = tasks
         .iter()
-        .find(|t| !evaluation_tasks.iter().any(|e: &&TeamTask| e.id == t.id))
+        .find(|t| {
+            !evaluation_tasks.iter().any(|e: &&TeamTask| e.id == t.id)
+                && !verifier_tasks.iter().any(|v: &&TeamTask| v.id == t.id)
+        })
         .or_else(|| tasks.first())
         .map(|t| strip_requirement_prefix(&t.subject))
         .unwrap_or_else(|| req_key.to_owned());
@@ -738,7 +758,7 @@ fn title_after_send_back(
     tasks
         .iter()
         .filter(|task| task.created_at >= sent_back)
-        .filter(|task| !task.owner.as_deref().is_some_and(|slot| verifier_slots.contains(slot)))
+        .filter(|task| !is_verification_task(task, verifier_slots))
         .filter(|task| !TeamTaskOrchestrationMeta::from_metadata(task.metadata.as_ref()).is_evaluation())
         .min_by_key(|task| task.created_at)
         .map(|task| strip_requirement_prefix(&task.subject))
@@ -1360,5 +1380,92 @@ mod tests {
         assert_eq!(confirmation_title(&item).chars().count(), CONFIRMATION_TITLE_MAX + 1);
         item.confirmation_rounds.clear();
         assert_eq!(confirmation_title(&item), "R6");
+    }
+
+    #[test]
+    fn verify_kind_task_drives_verifying_and_done_without_a_verifier_named_member() {
+        let agents = vec![
+            member("lead", None, TeammateRole::Lead),
+            member("alice", Some("woody-alarm-expert"), TeammateRole::Teammate),
+            member("bob", Some("woody-display-expert"), TeammateRole::Teammate),
+        ];
+        assert!(agents.iter().all(|agent| !is_verifier_agent(agent)));
+
+        let impl_done = timed_task(
+            "i1",
+            "[R1] Implement alarm",
+            "alice",
+            100,
+            serde_json::json!({ "completed_at": 150 }),
+        );
+        let mut verify_pending = sample_task(
+            "v1",
+            "[R1] Verify alarm",
+            Some("bob"),
+            TaskStatus::Pending,
+            Some(serde_json::json!({ "kind": TASK_KIND_VERIFY })),
+        );
+        verify_pending.created_at = 200;
+        verify_pending.updated_at = 200;
+
+        assert!(TeamTaskOrchestrationMeta::from_metadata(verify_pending.metadata.as_ref()).is_verification());
+        assert!(is_verification_task(&verify_pending, &BTreeSet::new()));
+        assert!(!is_work_task(
+            &verify_pending,
+            &BTreeSet::from(["lead"]),
+            &BTreeSet::new()
+        ));
+
+        // While the verify-kind task is open, the requirement waits in Verifying.
+        let items = requirement_items_by_key(&[impl_done.clone(), verify_pending.clone()], &agents);
+        assert_eq!(items["R1"].stage, TeamRequirementStage::Verifying);
+
+        // Once the verify-kind task gets a passed handoff, the requirement is Done.
+        let verify_passed = timed_task(
+            "v1",
+            "[R1] Verify alarm",
+            "bob",
+            200,
+            serde_json::json!({
+                "kind": TASK_KIND_VERIFY,
+                "completed_at": 250,
+                "handoff": passed_at("v1", 250)
+            }),
+        );
+        let items = requirement_items_by_key(&[impl_done.clone(), verify_passed.clone()], &agents);
+        assert_eq!(items["R1"].stage, TeamRequirementStage::Done);
+
+        // A later correction makes the earlier verify-kind pass stale -> Verifying again, even
+        // though the team has no verifier-named member.
+        let correction = timed_task(
+            "i2",
+            "[R1] Fix alarm",
+            "alice",
+            300,
+            serde_json::json!({ "completed_at": 350 }),
+        );
+        let items = requirement_items_by_key(&[impl_done.clone(), verify_passed, correction], &agents);
+        assert_eq!(items["R1"].stage, TeamRequirementStage::Verifying);
+
+        // A changes_requested handoff on a verify-kind task marks Blocked with rework_cycles == 1.
+        let verify_rejected = timed_task(
+            "v2",
+            "[R1] Verify alarm round 2",
+            "bob",
+            400,
+            serde_json::json!({
+                "kind": TASK_KIND_VERIFY,
+                "completed_at": 450,
+                "handoff": {
+                    "task_id": "v2",
+                    "status": "changes_requested",
+                    "summary": "Edge case fails",
+                    "submitted_at": 450
+                }
+            }),
+        );
+        let items = requirement_items_by_key(&[impl_done, verify_rejected], &agents);
+        assert_eq!(items["R1"].stage, TeamRequirementStage::Blocked);
+        assert_eq!(items["R1"].rework_cycles, 1);
     }
 }

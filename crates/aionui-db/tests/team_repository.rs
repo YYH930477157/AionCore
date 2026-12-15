@@ -49,6 +49,7 @@ fn make_team_for_user(id: &str, user_id: &str, name: &str) -> TeamRow {
         project_id: None,
         folder_id: None,
         guardrails_json: None,
+        report_protocol: "message".into(),
     }
 }
 

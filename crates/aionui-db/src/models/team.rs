@@ -25,6 +25,8 @@ pub struct TeamRow {
     /// Optional JSON-serialized `TeamGuardrails` (migration 047).
     #[serde(default)]
     pub guardrails_json: Option<String>,
+    /// Result reporting protocol: `'message'` (legacy teams) or `'handoff'` (migration 051).
+    pub report_protocol: String,
 }
 
 /// Row mapping for the `team_batches` table (Convoy batch orchestration).
@@ -150,6 +152,7 @@ mod tests {
             project_id: None,
             folder_id: None,
             guardrails_json: None,
+            report_protocol: "message".into(),
         };
         let parsed: Vec<serde_json::Value> = serde_json::from_str(&row.agents).expect("agents should be valid JSON");
         assert!(parsed.is_empty());

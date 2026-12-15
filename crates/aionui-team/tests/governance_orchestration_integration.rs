@@ -161,6 +161,7 @@ async fn team_submit_handoff_atomic_unblock_convoy_sync_and_rework_guardrail() {
         created_at: now,
         updated_at: now,
         guardrails_json: None,
+        report_protocol: "message".into(),
     })
     .await
     .unwrap();
@@ -451,6 +452,7 @@ async fn a_verdict_releases_only_on_a_pass_dedupes_retries_and_needs_a_new_round
         created_at: now,
         updated_at: now,
         guardrails_json: None,
+        report_protocol: "message".into(),
     })
     .await
     .unwrap();

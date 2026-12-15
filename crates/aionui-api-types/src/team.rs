@@ -119,6 +119,9 @@ pub struct CreateTeamRequest {
     pub workspace_mode: Option<String>,
     #[serde(default)]
     pub guardrails: Option<TeamGuardrails>,
+    /// Result reporting protocol: `handoff` (default for new teams) or `message` (legacy).
+    #[serde(default)]
+    pub report_protocol: Option<String>,
 }
 
 /// Key of [`TeamMemberExtras`] in a team member conversation's `extra`. Members
@@ -817,6 +820,9 @@ pub struct TeamResponse {
     pub leader_assistant_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guardrails: Option<TeamGuardrails>,
+    /// Result reporting protocol: `message` (legacy teams) or `handoff` (structured handoff).
+    #[serde(default = "message_report_protocol")]
+    pub report_protocol: String,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
 }
@@ -824,6 +830,17 @@ pub struct TeamResponse {
 /// The workspace mode of a team record that does not say.
 pub fn shared_workspace_mode() -> String {
     "shared".to_owned()
+}
+
+/// Legacy result reporting protocol (`team_send_message` + `team_task_update`).
+pub const TEAM_REPORT_PROTOCOL_MESSAGE: &str = "message";
+
+/// Structured result reporting protocol (`team_submit_handoff`).
+pub const TEAM_REPORT_PROTOCOL_HANDOFF: &str = "handoff";
+
+/// The report protocol of a team record that does not say.
+pub fn message_report_protocol() -> String {
+    TEAM_REPORT_PROTOCOL_MESSAGE.to_owned()
 }
 
 /// Type alias for team list responses.
@@ -991,7 +1008,8 @@ pub struct TeamTaskResponse {
     pub blocks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requirement_key: Option<String>,
-    /// `evaluate` for a read-only evaluation before a change; `None` for ordinary tasks.
+    /// `evaluate` for a read-only evaluation before a change, `verify` for a verification task;
+    /// `None` for ordinary tasks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1544,6 +1562,7 @@ mod tests {
             }],
             leader_assistant_id: Some("slot-1".into()),
             guardrails: None,
+            report_protocol: TEAM_REPORT_PROTOCOL_HANDOFF.into(),
             created_at: 1700000000000,
             updated_at: 1700001000000,
         };
@@ -1552,6 +1571,7 @@ mod tests {
         assert_eq!(json["name"], "Alpha");
         assert_eq!(json["workspace"], "/workspace/team-1");
         assert_eq!(json["leader_assistant_id"], "slot-1");
+        assert_eq!(json["report_protocol"], "handoff");
         assert_eq!(json["created_at"], 1700000000000_i64);
         assert_eq!(json["updated_at"], 1700001000000_i64);
         assert_eq!(json["assistants"].as_array().unwrap().len(), 1);
@@ -1568,11 +1588,13 @@ mod tests {
             assistants: vec![],
             leader_assistant_id: None,
             guardrails: None,
+            report_protocol: TEAM_REPORT_PROTOCOL_MESSAGE.into(),
             created_at: 1700000000000,
             updated_at: 1700000000000,
         };
         let json = serde_json::to_value(&team).unwrap();
         assert!(json.get("leader_assistant_id").is_none());
+        assert_eq!(json["report_protocol"], "message");
         assert!(json["assistants"].as_array().unwrap().is_empty());
     }
 
@@ -1724,12 +1746,41 @@ mod tests {
             ],
             leader_assistant_id: Some("s1".into()),
             guardrails: None,
+            report_protocol: TEAM_REPORT_PROTOCOL_HANDOFF.into(),
             created_at: 1000,
             updated_at: 2000,
         };
         let json = serde_json::to_string(&team).unwrap();
         let parsed: TeamResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, team);
+    }
+
+    #[test]
+    fn report_protocol_serde_defaults() {
+        let req: CreateTeamRequest = serde_json::from_value(serde_json::json!({
+            "name": "Alpha",
+            "agents": []
+        }))
+        .unwrap();
+        assert_eq!(req.report_protocol, None);
+
+        let explicit_req: CreateTeamRequest = serde_json::from_value(serde_json::json!({
+            "name": "Alpha",
+            "agents": [],
+            "report_protocol": "message"
+        }))
+        .unwrap();
+        assert_eq!(explicit_req.report_protocol.as_deref(), Some("message"));
+
+        let legacy_resp: TeamResponse = serde_json::from_value(serde_json::json!({
+            "id": "team-legacy",
+            "name": "Legacy",
+            "assistants": [],
+            "created_at": 1,
+            "updated_at": 1
+        }))
+        .unwrap();
+        assert_eq!(legacy_resp.report_protocol, TEAM_REPORT_PROTOCOL_MESSAGE);
     }
 
     #[test]

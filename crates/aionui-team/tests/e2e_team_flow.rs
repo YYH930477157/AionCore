@@ -766,6 +766,7 @@ async fn setup_session_with_turn_recorder_inner(
         created_at: 1000,
         updated_at: 1000,
         guardrails: None,
+        report_protocol: aionui_api_types::TEAM_REPORT_PROTOCOL_HANDOFF.into(),
     };
 
     let session = TeamSession::start(
@@ -826,6 +827,7 @@ async fn setup_session_with_runtime_ports(
         created_at: 1000,
         updated_at: 1000,
         guardrails: None,
+        report_protocol: aionui_api_types::TEAM_REPORT_PROTOCOL_HANDOFF.into(),
     };
 
     let session = TeamSession::start(

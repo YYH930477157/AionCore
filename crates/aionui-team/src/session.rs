@@ -34,7 +34,9 @@ use crate::ports::{
     SlashCommandRecognition,
 };
 use crate::prompt_dump::{TeamPromptDumpConfig, TeamWakePromptDump, dump_team_wake_prompt};
-use crate::prompts::{build_lead_prompt_for_transport, build_teammate_prompt_for_transport, build_wake_payload};
+use crate::prompts::{
+    build_lead_prompt_for_transport_and_protocol, build_teammate_prompt_for_transport_and_protocol, build_wake_payload,
+};
 use crate::provisioning::PersistSpawnedAgentRequest;
 use crate::scheduler::{TeammateManager, normalize_name};
 use crate::service::TeamSessionService;
@@ -251,14 +253,17 @@ impl TeamSession {
             team_run_manager.clone(),
         ));
 
-        let scheduler = Arc::new(TeammateManager::new(
-            team.id.clone(),
-            user_id.clone(),
-            &team.agents,
-            mailbox.clone(),
-            task_board.clone(),
-            broadcaster.clone(),
-        ));
+        let scheduler = Arc::new(
+            TeammateManager::new(
+                team.id.clone(),
+                user_id.clone(),
+                &team.agents,
+                mailbox.clone(),
+                task_board.clone(),
+                broadcaster.clone(),
+            )
+            .with_report_protocol(team.report_protocol.clone()),
+        );
 
         let auth_token = aionui_common::generate_id();
         let mcp_server = TeamMcpServer::start_with_prompt_dump(
@@ -621,16 +626,23 @@ impl TeamSession {
                     let first_message = if needs_role_prompt {
                         let tool_transport = self.team_tool_transport_for_agent(&agent).await?;
                         let role_prompt = match agent.role {
-                            TeammateRole::Lead => build_lead_prompt_for_transport(
+                            TeammateRole::Lead => build_lead_prompt_for_transport_and_protocol(
                                 &agent,
                                 &self.team.name,
                                 &self.scheduler.list_agents().await,
                                 &[],
                                 tool_transport,
+                                &self.team.report_protocol,
                             ),
                             TeammateRole::Teammate => {
                                 let members = self.scheduler.list_agents().await;
-                                build_teammate_prompt_for_transport(&agent, &self.team.name, &members, tool_transport)
+                                build_teammate_prompt_for_transport_and_protocol(
+                                    &agent,
+                                    &self.team.name,
+                                    &members,
+                                    tool_transport,
+                                    &self.team.report_protocol,
+                                )
                             }
                         };
                         format!("{role_prompt}\n\n{wake_body}")
@@ -3250,6 +3262,7 @@ mod tests {
             created_at: 1000,
             updated_at: 1000,
             guardrails: None,
+            report_protocol: aionui_api_types::TEAM_REPORT_PROTOCOL_HANDOFF.into(),
         }
     }
 

@@ -2352,6 +2352,7 @@ async fn recovery_creates_system_run_intents_without_restoring_old_memory_run() 
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -2417,6 +2418,7 @@ async fn teammate_first_wake_uses_canonical_prompt_at_service_boundary() {
                 agents: aionrs_two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -2460,12 +2462,68 @@ async fn teammate_first_wake_uses_canonical_prompt_at_service_boundary() {
     let first_message = &worker_request.content;
     assert!(first_message.contains("## Team Governance"));
     assert!(first_message.contains("You MUST use the `team_*` MCP tools for ALL team coordination."));
-    assert!(first_message.contains("Use team_send_message to report results to the leader"));
+    assert!(first_message.contains("call `team_submit_handoff` once for the task"));
+    assert!(!first_message.contains("mark the task \"completed\""));
     assert!(first_message.contains("STOP GENERATING"));
     assert!(!first_message.contains(
         "You execute tasks assigned by the Lead Agent. Focus on completing your assigned work thoroughly and reporting back."
     ));
     assert!(first_message.contains("do X"));
+}
+
+#[tokio::test]
+async fn teammate_first_wake_uses_message_protocol_prompt_when_requested() {
+    let (svc, _team_repo, turn_port, _conv_repo) = setup_with_recording_turn_port();
+    let created = svc
+        .create_team(
+            "user1",
+            CreateTeamRequest {
+                workspace_mode: None,
+                name: "Legacy Message Teammate".into(),
+                agents: aionrs_two_agent_input(),
+                workspace: None,
+                guardrails: None,
+                report_protocol: Some("message".into()),
+            },
+        )
+        .await
+        .expect("create team");
+    let worker_slot_id = created.assistants[1].slot_id.clone();
+    svc.stop_session("user1", &created.id)
+        .await
+        .expect("clear existing session");
+
+    svc.ensure_session("user1", &created.id).await.expect("ensure");
+    svc.send_message_to_agent("user1", &created.id, &worker_slot_id, "do legacy X", None)
+        .await
+        .expect("deliver to teammate triggers lazy wakeup");
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if turn_port
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request.slot_id == worker_slot_id)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("teammate recovery turn should run");
+
+    let requests = turn_port.requests.lock().unwrap();
+    let worker_request = requests
+        .iter()
+        .find(|request| request.slot_id == worker_slot_id)
+        .expect("worker turn request");
+    let first_message = &worker_request.content;
+    assert!(first_message.contains("Use team_send_message to report results to the leader"));
+    assert!(first_message.contains("mark the task \"completed\""));
+    assert!(first_message.contains("do legacy X"));
 }
 
 #[tokio::test]
@@ -2480,6 +2538,7 @@ async fn ensure_session_does_not_run_self_message_only_recovery_turn() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -2842,6 +2901,7 @@ async fn renew_active_lease_records_all_team_agent_conversations() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -2879,6 +2939,7 @@ async fn renew_active_lease_allows_empty_team_without_unrelated_lease() {
             project_id: None,
             folder_id: None,
             guardrails_json: None,
+            report_protocol: "message".into(),
         })
         .await
         .expect("insert empty team");
@@ -2907,6 +2968,7 @@ async fn renew_active_lease_rejects_team_owned_by_other_user() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -2953,6 +3015,7 @@ async fn tc1_create_team_with_multiple_agents() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -2985,6 +3048,7 @@ async fn stop_team_processes_kills_members_but_keeps_rows() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -3033,6 +3097,7 @@ async fn stop_team_processes_rejects_unknown_or_foreign_team() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -3070,6 +3135,7 @@ async fn create_team_rejects_existing_conversation_id_request_side_adoption() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -3100,6 +3166,7 @@ async fn create_team_with_workspace_writes_same_workspace_to_team_and_initial_ag
                 agents: two_agent_input(),
                 workspace: Some(workspace.clone()),
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -3154,6 +3221,7 @@ async fn create_team_side_branch_backfills_project_binding_when_injected() {
                 agents: two_agent_input(),
                 workspace: Some(workspace_dir.to_string_lossy().into_owned()),
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -3187,6 +3255,7 @@ async fn create_team_without_workspace_uses_leader_auto_workspace_for_all_initia
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -3278,6 +3347,7 @@ async fn tc_create_team_prefers_assistant_avatar_over_backend_logo() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -3351,6 +3421,7 @@ async fn tc_create_team_carries_assistant_identity_into_lead_conversation_extra(
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -3440,6 +3511,7 @@ async fn tc_create_team_derives_backend_from_assistant_when_backend_missing() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -3529,6 +3601,7 @@ async fn tc_create_team_ignores_requested_backend_when_assistant_id_present() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -3599,6 +3672,7 @@ async fn team_preset_assistant_snapshot_is_frozen() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -3671,6 +3745,7 @@ async fn team_assistant_mcp_selection_wins_over_frozen_preset_defaults() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -3752,6 +3827,7 @@ async fn team_members_receive_only_their_own_assistant_mcp_binding() {
                 ],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -3818,6 +3894,7 @@ async fn assistant_mcp_change_refreshes_dormant_idle_and_duplicate_revisions() {
                 ],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -3954,6 +4031,7 @@ async fn full_reconcile_recovers_a_binding_change_whose_event_was_never_delivere
                 ],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -4058,6 +4136,7 @@ async fn spawned_preset_assistant_snapshot_is_frozen() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -4117,6 +4196,7 @@ async fn ta_add_agent_uses_model_fallback_for_acp_backend() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -4214,6 +4294,7 @@ async fn ta_add_agent_derives_backend_from_assistant_when_backend_missing() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -4312,6 +4393,7 @@ async fn ta_add_agent_ignores_requested_backend_when_assistant_id_present() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -4356,6 +4438,7 @@ async fn tc2_create_single_agent_team() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -4396,6 +4479,7 @@ async fn create_team_uses_explicit_leader_role_when_leader_is_not_first() {
                 ],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -4428,6 +4512,7 @@ async fn create_team_rejects_zero_leaders() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await;
@@ -4466,6 +4551,7 @@ async fn create_team_rejects_multiple_leaders() {
                 ],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await;
@@ -4493,6 +4579,7 @@ async fn create_team_rejects_unknown_role() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await;
@@ -4512,6 +4599,7 @@ async fn tc5_empty_agents_returns_error() {
                 agents: vec![],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await;
@@ -4530,6 +4618,7 @@ async fn tc3_each_agent_has_conversation_id() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -4561,6 +4650,7 @@ async fn tl2_list_multiple_teams() {
             agents: two_agent_input(),
             workspace: None,
             guardrails: None,
+            report_protocol: None,
         },
     )
     .await
@@ -4573,6 +4663,7 @@ async fn tl2_list_multiple_teams() {
             agents: two_agent_input(),
             workspace: None,
             guardrails: None,
+            report_protocol: None,
         },
     )
     .await
@@ -4593,6 +4684,7 @@ async fn tl3_list_teams_filters_by_owner() {
             agents: two_agent_input(),
             workspace: None,
             guardrails: None,
+            report_protocol: None,
         },
     )
     .await
@@ -4605,6 +4697,7 @@ async fn tl3_list_teams_filters_by_owner() {
             agents: two_agent_input(),
             workspace: None,
             guardrails: None,
+            report_protocol: None,
         },
     )
     .await
@@ -4636,6 +4729,7 @@ async fn tl_list_teams_includes_pending_confirmation_counts_without_rebuilding_t
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -4676,6 +4770,7 @@ async fn change_workspace_moves_the_team_and_every_member() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -4725,6 +4820,7 @@ async fn change_workspace_refuses_a_missing_folder_or_an_unknown_mode() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -4771,6 +4867,7 @@ async fn a_team_created_in_its_own_worktree_keeps_the_isolated_mode() {
                 agents: two_agent_input(),
                 workspace: Some(worktree.path().to_string_lossy().into_owned()),
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -4807,6 +4904,7 @@ async fn creating_a_team_refuses_an_unknown_mode_or_isolation_without_a_folder()
                     agents: two_agent_input(),
                     workspace: workspace.clone(),
                     guardrails: None,
+                    report_protocol: None,
                 },
             )
             .await;
@@ -4829,6 +4927,7 @@ async fn night_duty_saves_questions_for_the_morning_and_refuses_confirmations() 
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -4880,6 +4979,7 @@ async fn night_duty_must_end_in_the_future() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -4913,6 +5013,7 @@ async fn tg1_get_existing_team() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -4943,6 +5044,7 @@ async fn tg3_get_team_rejects_cross_user_access() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -4967,6 +5069,7 @@ async fn td1_delete_existing_team() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -4998,6 +5101,7 @@ async fn tr1_rename_existing_team() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -5027,6 +5131,7 @@ async fn tr5_rename_team_rejects_cross_user_access() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -5061,6 +5166,7 @@ async fn aa1_add_agent_to_team() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -5113,6 +5219,7 @@ async fn manual_add_without_active_run_opens_system_lifecycle_run() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -5187,6 +5294,7 @@ async fn add_agent_rejects_leader_role() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -5231,6 +5339,7 @@ async fn add_agent_allows_same_assistant_id_multiple_times() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -5298,6 +5407,7 @@ async fn manual_add_agent_active_session_attaches_runtime_in_background_without_
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -5380,6 +5490,7 @@ async fn manual_add_agent_attach_failure_marks_slot_error_without_leader_notice(
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -5559,6 +5670,7 @@ async fn reensure_with_failed_teammate_keeps_team_usable_and_inline() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -5677,6 +5789,7 @@ async fn failed_member_stays_inline_and_removal_restores_ready() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -5778,6 +5891,7 @@ async fn remove_during_attach_cancels_work_and_rejects_late_ready() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -5862,6 +5976,7 @@ async fn aa_add_agent_inherits_team_workspace() {
                 }],
                 workspace: Some(workspace.clone()),
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -5912,6 +6027,7 @@ async fn add_agent_backfills_empty_team_workspace_from_leader_workspace() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -5970,6 +6086,7 @@ async fn add_agent_uses_team_temp_workspace_when_team_and_leader_workspaces_are_
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -6035,6 +6152,7 @@ async fn add_agent_does_not_create_teammate_when_workspace_writeback_fails() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -6089,6 +6207,7 @@ async fn add_agent_continues_when_team_temp_leader_patch_fails() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -6147,6 +6266,7 @@ async fn provisioning_writes_typed_team_binding_for_create_and_add_agent() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -6232,6 +6352,7 @@ async fn provisioning_resolves_acp_backend_from_agent_metadata() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -6292,6 +6413,7 @@ async fn ar1_remove_agent_from_team() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -6320,6 +6442,7 @@ async fn membership_persist_failure_does_not_delete_the_conversation() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -6368,6 +6491,7 @@ async fn remove_tolerates_current_session_already_missing_the_slot() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -6410,6 +6534,7 @@ async fn manual_remove_agent_projects_team_system_message_without_active_team_ru
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -6447,6 +6572,7 @@ async fn remove_agent_rejects_leader() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -6472,6 +6598,7 @@ async fn ar4_remove_nonexistent_agent() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -6493,6 +6620,7 @@ async fn an1_rename_agent() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -6521,6 +6649,7 @@ async fn observed_model_switch_updates_all_model_facts_and_survives_rebuild() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -6577,6 +6706,7 @@ async fn ensure_session_repairs_legacy_model_facts_from_confirmed_selection() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -6648,6 +6778,7 @@ async fn setting_the_model_config_option_persists_roster_conversation_and_live_s
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -6728,6 +6859,7 @@ async fn setting_a_non_model_config_option_leaves_the_model_untouched() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -6777,6 +6909,7 @@ async fn update_agent_model_rejects_an_empty_model_without_changing_the_roster()
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -6810,6 +6943,7 @@ async fn an3_rename_nonexistent_agent() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -6835,6 +6969,7 @@ async fn es1_ensure_session_creates_session() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -6907,6 +7042,7 @@ async fn spawn_agent_in_session_succeeds_without_active_team_run() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -6967,6 +7103,7 @@ async fn leader_spawn_then_immediate_ensure_joins_the_same_attach_operation() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7029,6 +7166,7 @@ async fn lead_send_agent_message_without_active_run_opens_system_lifecycle_run()
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7079,6 +7217,7 @@ async fn lead_shutdown_agent_without_active_run_opens_system_lifecycle_run() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7132,6 +7271,7 @@ async fn spawn_agent_in_session_aborts_lease_when_persistence_fails() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7180,6 +7320,7 @@ async fn spawn_agent_in_session_compensates_when_welcome_mailbox_write_fails() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7221,6 +7362,7 @@ async fn es2_ensure_session_is_idempotent() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7249,6 +7391,7 @@ async fn es4_ensure_session_rejects_cross_user_access() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7288,6 +7431,7 @@ async fn ensure_session_broadcasts_starting_and_ready_session_status() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7326,6 +7470,7 @@ async fn ensure_session_existing_ready_session_broadcasts_ready_terminal_status(
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7366,6 +7511,7 @@ async fn ss1_stop_session() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7387,6 +7533,7 @@ async fn ss3_stop_session_without_active_is_noop() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7407,6 +7554,7 @@ async fn ss4_stop_session_rejects_cross_user_access() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7440,6 +7588,7 @@ async fn sm1_send_message_with_active_session() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7463,6 +7612,7 @@ async fn sm2_send_message_rejects_cross_user_access() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7485,6 +7635,7 @@ async fn sa_send_message_to_agent_with_active_session() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7509,6 +7660,7 @@ async fn sa2_send_message_to_agent_rejects_cross_user_access() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7534,6 +7686,7 @@ async fn sa3_send_message_to_nonexistent_agent() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7562,6 +7715,7 @@ async fn dispose_all_cleans_up_sessions() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7575,6 +7729,7 @@ async fn dispose_all_cleans_up_sessions() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7606,6 +7761,7 @@ async fn td_delete_team_stops_session() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7634,6 +7790,7 @@ async fn d9_create_team_persists_without_warming_initial_agents() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7666,6 +7823,7 @@ async fn d9_ensure_session_warms_up_only_the_lead() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7709,6 +7867,7 @@ async fn d9_ensure_session_warms_up_only_the_lead_without_teammate_stagger() {
                 agents: five_agent_input_leader_not_first(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7780,6 +7939,7 @@ async fn d9_ensure_session_persists_team_mcp_stdio_config() {
                 agents: aionrs_two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7838,6 +7998,7 @@ async fn direct_cli_ensure_session_persists_team_mcp_stdio_config_for_every_desc
                     }],
                     workspace: None,
                     guardrails: None,
+                    report_protocol: None,
                 },
             )
             .await
@@ -7861,6 +8022,7 @@ async fn d9_ensure_session_is_idempotent() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7895,6 +8057,7 @@ async fn manual_add_then_immediate_ensure_joins_attach_without_rebuilding_sessio
                 agents: vec![team_agent_input("Lead", "lead", "claude")],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -7968,6 +8131,7 @@ async fn concurrent_ensures_launch_one_dynamic_attach() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -8038,6 +8202,7 @@ async fn stopped_session_rejects_late_attach_completion() {
                 agents: vec![team_agent_input("Lead", "lead", "claude")],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -8138,6 +8303,7 @@ async fn d9_ensure_session_rollbacks_when_build_fails() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -8206,6 +8372,7 @@ async fn cold_bootstrap_failure_stops_session_when_leader_attach_fails() {
                 agents: four_agent_input_leader_not_first(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -8293,6 +8460,7 @@ async fn ensure_session_serializes_manual_add_until_rebuild_completes() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -8355,6 +8523,7 @@ async fn ensure_session_serializes_manual_remove_until_rebuild_completes() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -8408,6 +8577,7 @@ async fn ensure_session_serializes_manual_rename_until_rebuild_completes() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -8476,6 +8646,7 @@ async fn w4_d23_concurrent_add_agent_preserves_every_insertion() {
                 }],
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -8547,6 +8718,7 @@ async fn d115_remove_team_kills_every_agent_process() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -8605,6 +8777,7 @@ async fn attach_agent_runtime_wakes_dormant_teammate() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -8653,6 +8826,7 @@ async fn attach_agent_runtime_rejects_cross_user() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -8690,6 +8864,7 @@ async fn attach_agent_runtime_rejects_unknown_slot() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -8723,6 +8898,7 @@ async fn waking_dormant_teammate_does_not_resurface_session_starting() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -8808,6 +8984,7 @@ async fn failed_teammate_wakeup_does_not_flip_session_to_failed() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -8890,6 +9067,7 @@ async fn lazy_attach_failure_preserves_unread_and_skips_leader_on_human_delivery
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -8995,6 +9173,7 @@ async fn agent_triggered_attach_failure_notifies_leader() {
                 agents: two_agent_input(),
                 workspace: None,
                 guardrails: None,
+                report_protocol: None,
             },
         )
         .await
@@ -9057,6 +9236,7 @@ fn activity_team_row(id: &str, user_id: &str) -> aionui_db::models::TeamRow {
         project_id: None,
         folder_id: None,
         guardrails_json: None,
+        report_protocol: "message".into(),
     }
 }
 

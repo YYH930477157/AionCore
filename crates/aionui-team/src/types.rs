@@ -172,6 +172,9 @@ pub struct Team {
     pub lead_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guardrails: Option<TeamGuardrails>,
+    /// Result reporting protocol: `message` (legacy teams) or `handoff` (structured handoff).
+    #[serde(default = "aionui_api_types::message_report_protocol")]
+    pub report_protocol: String,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
 }
@@ -310,6 +313,7 @@ impl Team {
             agents,
             lead_agent_id: row.lead_agent_id.clone(),
             guardrails,
+            report_protocol: row.report_protocol.clone(),
             created_at: row.created_at,
             updated_at: row.updated_at,
         })
@@ -324,6 +328,7 @@ impl Team {
             assistants: self.agents.iter().map(|a| a.to_response()).collect(),
             leader_assistant_id: self.lead_agent_id.clone(),
             guardrails: self.guardrails.clone(),
+            report_protocol: self.report_protocol.clone(),
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
@@ -682,12 +687,14 @@ mod tests {
             project_id: None,
             folder_id: None,
             guardrails_json: None,
+            report_protocol: "handoff".into(),
         };
         let team = Team::from_row(&row).unwrap();
         assert_eq!(team.id, "t1");
         assert_eq!(team.agents.len(), 1);
         assert_eq!(team.agents[0].slot_id, "s1");
         assert_eq!(team.lead_agent_id.as_deref(), Some("s1"));
+        assert_eq!(team.report_protocol, "handoff");
     }
 
     #[test]
@@ -714,6 +721,7 @@ mod tests {
             created_at: 1000,
             updated_at: 2000,
             guardrails: None,
+            report_protocol: "handoff".into(),
         };
         let resp = team.to_response();
         assert_eq!(resp.id, "t1");
@@ -721,6 +729,7 @@ mod tests {
         assert_eq!(resp.assistants.len(), 1);
         assert_eq!(resp.assistants[0].slot_id, "s1");
         assert_eq!(resp.leader_assistant_id.as_deref(), Some("s1"));
+        assert_eq!(resp.report_protocol, "handoff");
         assert_eq!(resp.created_at, 1000);
         assert_eq!(resp.updated_at, 2000);
     }
@@ -742,6 +751,7 @@ mod tests {
             project_id: None,
             folder_id: None,
             guardrails_json: None,
+            report_protocol: "message".into(),
         };
         assert!(Team::from_row(&row).is_err());
     }

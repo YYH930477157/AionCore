@@ -73,24 +73,35 @@ struct TestEnv {
 }
 
 async fn setup() -> TestEnv {
-    setup_with_prompt_dump(None).await
+    setup_with_options(None, aionui_api_types::TEAM_REPORT_PROTOCOL_HANDOFF).await
 }
 
 async fn setup_with_prompt_dump(prompt_dump: Option<TeamPromptDumpConfig>) -> TestEnv {
+    setup_with_options(prompt_dump, aionui_api_types::TEAM_REPORT_PROTOCOL_HANDOFF).await
+}
+
+async fn setup_with_report_protocol(report_protocol: &str) -> TestEnv {
+    setup_with_options(None, report_protocol).await
+}
+
+async fn setup_with_options(prompt_dump: Option<TeamPromptDumpConfig>, report_protocol: &str) -> TestEnv {
     let repo = Arc::new(MockTeamRepo::new());
     let mailbox = Arc::new(Mailbox::new(repo.clone()));
     let task_board = Arc::new(TaskBoard::new(repo.clone()));
     let recorder = Arc::new(RecordingBroadcaster::new());
     let broadcaster: Arc<dyn EventBroadcaster> = recorder.clone();
     let agents = make_agents();
-    let scheduler = Arc::new(TeammateManager::new(
-        "team-1".into(),
-        "user-1".into(),
-        &agents,
-        mailbox,
-        task_board,
-        broadcaster.clone(),
-    ));
+    let scheduler = Arc::new(
+        TeammateManager::new(
+            "team-1".into(),
+            "user-1".into(),
+            &agents,
+            mailbox,
+            task_board,
+            broadcaster.clone(),
+        )
+        .with_report_protocol(report_protocol),
+    );
 
     // W5-D29e: standalone MCP server without a live TeamSessionService —
     // the Weak cannot upgrade, so `team_spawn_agent` will surface the
@@ -1593,4 +1604,266 @@ async fn tsr3_send_message_without_sentinel_rejects_without_live_team_run_servic
     drop(state);
 
     env.server.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Tests: Task kind "verify" and handoff-protocol completion enforcement
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ttc_kind_verify_accepted_and_invalid_kind_lists_both() {
+    let env = setup().await;
+    let mut lead = connect_and_init(env.server.port(), "test-token-123", "lead-1").await;
+
+    let resp = call_tool(
+        &mut lead,
+        2,
+        "team_task_create",
+        json!({
+            "subject": "[R1] Verify alarm threshold",
+            "owner": "worker-1",
+            "kind": "verify"
+        }),
+    )
+    .await;
+    assert!(!is_error_response(&resp), "kind verify must be accepted: {resp}");
+    let payload: Value = serde_json::from_str(&extract_text(&resp)).unwrap();
+    let task_id = payload["task"]["task_id"].as_str().unwrap().to_owned();
+
+    let upper_resp = call_tool(
+        &mut lead,
+        3,
+        "team_task_create",
+        json!({
+            "subject": "[R2] Verify display",
+            "owner": "worker-1",
+            "kind": "VERIFY"
+        }),
+    )
+    .await;
+    assert!(
+        !is_error_response(&upper_resp),
+        "uppercase VERIFY must be accepted: {upper_resp}"
+    );
+    let upper_payload: Value = serde_json::from_str(&extract_text(&upper_resp)).unwrap();
+    let upper_id = upper_payload["task"]["task_id"].as_str().unwrap().to_owned();
+
+    {
+        let state = env._repo.state.lock().unwrap();
+        for id in [&task_id, &upper_id] {
+            let row = state.tasks.iter().find(|t| t.id == *id).expect("task persisted");
+            let meta: Value = serde_json::from_str(row.metadata.as_deref().unwrap()).unwrap();
+            assert_eq!(meta["kind"], "verify");
+        }
+    }
+
+    let bad_resp = call_tool(
+        &mut lead,
+        4,
+        "team_task_create",
+        json!({
+            "subject": "[R3] Bad kind",
+            "kind": "review"
+        }),
+    )
+    .await;
+    assert!(is_error_response(&bad_resp), "unknown kind must be rejected");
+    assert_eq!(
+        bad_resp["result"]["structuredContent"]["details"]["classification"],
+        aionui_api_types::TEAM_TOOL_GUIDANCE_CLASSIFICATION
+    );
+    assert_eq!(
+        extract_text(&bad_resp),
+        "Invalid params: kind accepts only \"evaluate\" or \"verify\", not \"review\"; leave it out for other tasks"
+    );
+
+    env.server.stop();
+}
+
+#[tokio::test]
+async fn verify_kind_task_changes_requested_completes_and_holds_downstream_without_verifier_agent() {
+    let env = setup().await;
+    let mut lead = connect_and_init(env.server.port(), "test-token-123", "lead-1").await;
+    let mut worker = connect_and_init(env.server.port(), "test-token-123", "worker-1").await;
+
+    // Create a verify-kind task owned by a non-verifier-named worker and a downstream task blocked by it.
+    let v1_resp = call_tool(
+        &mut lead,
+        2,
+        "team_task_create",
+        json!({
+            "subject": "[R1] Check alarm",
+            "owner": "worker-1",
+            "kind": "verify"
+        }),
+    )
+    .await;
+    assert!(!is_error_response(&v1_resp), "create v1 failed: {v1_resp}");
+    let v1_id = serde_json::from_str::<Value>(&extract_text(&v1_resp)).unwrap()["task"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let d1_resp = call_tool(
+        &mut lead,
+        3,
+        "team_task_create",
+        json!({
+            "subject": "[R1] Release notes",
+            "owner": "worker-1",
+            "blocked_by": [v1_id]
+        }),
+    )
+    .await;
+    assert!(!is_error_response(&d1_resp), "create d1 failed: {d1_resp}");
+    let d1_id = serde_json::from_str::<Value>(&extract_text(&d1_resp)).unwrap()["task"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // changes_requested on a verify-kind task completes it while holding downstream.
+    let reject_resp = call_tool(
+        &mut worker,
+        4,
+        "team_submit_handoff",
+        json!({
+            "task_id": v1_id,
+            "status": "changes_requested",
+            "summary": "Threshold check failed",
+            "evidence": ["cargo test failed on threshold"]
+        }),
+    )
+    .await;
+    assert!(!is_error_response(&reject_resp), "submit handoff failed: {reject_resp}");
+    let reject_payload: Value = serde_json::from_str(&extract_text(&reject_resp)).unwrap();
+    assert_eq!(reject_payload["task"]["status"], "completed");
+    assert_eq!(reject_payload["unblocked_task_ids"], json!([]));
+    {
+        let state = env._repo.state.lock().unwrap();
+        let d1 = state.tasks.iter().find(|t| t.id == d1_id).unwrap();
+        let blocked_by: Vec<String> = serde_json::from_str(&d1.blocked_by).unwrap();
+        assert_eq!(blocked_by, vec![v1_id.clone()]);
+    }
+
+    // A second verify-kind task with status "passed" completes and releases its downstream task.
+    let v2_resp = call_tool(
+        &mut lead,
+        5,
+        "team_task_create",
+        json!({
+            "subject": "[R1] Re-check alarm",
+            "owner": "worker-1",
+            "kind": "verify"
+        }),
+    )
+    .await;
+    assert!(!is_error_response(&v2_resp), "create v2 failed: {v2_resp}");
+    let v2_id = serde_json::from_str::<Value>(&extract_text(&v2_resp)).unwrap()["task"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let d2_resp = call_tool(
+        &mut lead,
+        6,
+        "team_task_create",
+        json!({
+            "subject": "[R1] Finalize",
+            "owner": "worker-1",
+            "blocked_by": [v2_id]
+        }),
+    )
+    .await;
+    assert!(!is_error_response(&d2_resp), "create d2 failed: {d2_resp}");
+    let d2_id = serde_json::from_str::<Value>(&extract_text(&d2_resp)).unwrap()["task"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let pass_resp = call_tool(
+        &mut worker,
+        7,
+        "team_submit_handoff",
+        json!({
+            "task_id": v2_id,
+            "status": "passed",
+            "summary": "All checks passed",
+            "evidence": ["cargo test passed"]
+        }),
+    )
+    .await;
+    assert!(!is_error_response(&pass_resp), "pass handoff failed: {pass_resp}");
+    let pass_payload: Value = serde_json::from_str(&extract_text(&pass_resp)).unwrap();
+    assert_eq!(pass_payload["task"]["status"], "completed");
+    assert_eq!(pass_payload["unblocked_task_ids"], json!([d2_id]));
+    {
+        let state = env._repo.state.lock().unwrap();
+        let d2 = state.tasks.iter().find(|t| t.id == d2_id).unwrap();
+        let blocked_by: Vec<String> = serde_json::from_str(&d2.blocked_by).unwrap();
+        assert!(blocked_by.is_empty(), "passed handoff must unblock downstream");
+    }
+
+    env.server.stop();
+}
+
+#[tokio::test]
+async fn handoff_team_refuses_member_task_update_completed_but_allows_lead_and_message_team() {
+    // 1. Handoff team: member may mark in_progress, is refused on completed with guidance,
+    //    task stays unchanged, and lead is still allowed to mark completed.
+    let handoff_env = setup_with_report_protocol(aionui_api_types::TEAM_REPORT_PROTOCOL_HANDOFF).await;
+    let mut lead = connect_and_init(handoff_env.server.port(), "test-token-123", "lead-1").await;
+    let mut worker = connect_and_init(handoff_env.server.port(), "test-token-123", "worker-1").await;
+
+    let task_id = create_task(&mut lead, 2, "[R1] Implement feature", Some("worker-1")).await;
+    update_task_status(&mut worker, 3, &task_id, "in_progress").await;
+
+    let refused = call_tool(
+        &mut worker,
+        4,
+        "team_task_update",
+        json!({ "task_id": task_id, "status": "completed" }),
+    )
+    .await;
+    assert!(is_error_response(&refused), "member completing task must be refused");
+    assert_eq!(
+        refused["result"]["structuredContent"]["details"]["classification"],
+        aionui_api_types::TEAM_TOOL_GUIDANCE_CLASSIFICATION
+    );
+    let guidance = extract_text(&refused);
+    assert_eq!(
+        guidance,
+        format!(
+            "Task {task_id} was not changed: in this team, members finish tasks with `team_submit_handoff` instead of \
+             marking them completed with `team_task_update`. Call `team_submit_handoff` with task_id \"{task_id}\", status \
+             \"passed\" (or \"blocked\" / \"changes_requested\" as fits), files_changed, and evidence."
+        )
+    );
+    {
+        let state = handoff_env._repo.state.lock().unwrap();
+        let row = state.tasks.iter().find(|t| t.id == task_id).unwrap();
+        assert_eq!(row.status, "in_progress", "refused update must leave task unchanged");
+    }
+
+    // Lead is still allowed to complete tasks with team_task_update.
+    update_task_status(&mut lead, 5, &task_id, "completed").await;
+    {
+        let state = handoff_env._repo.state.lock().unwrap();
+        let row = state.tasks.iter().find(|t| t.id == task_id).unwrap();
+        assert_eq!(row.status, "completed");
+    }
+    handoff_env.server.stop();
+
+    // 2. Message team: legacy behavior unchanged — member may mark task completed.
+    let message_env = setup_with_report_protocol(aionui_api_types::TEAM_REPORT_PROTOCOL_MESSAGE).await;
+    let mut msg_lead = connect_and_init(message_env.server.port(), "test-token-123", "lead-1").await;
+    let mut msg_worker = connect_and_init(message_env.server.port(), "test-token-123", "worker-1").await;
+
+    let legacy_task_id = create_task(&mut msg_lead, 2, "[R1] Legacy feature", Some("worker-1")).await;
+    update_task_status(&mut msg_worker, 3, &legacy_task_id, "completed").await;
+    {
+        let state = message_env._repo.state.lock().unwrap();
+        let row = state.tasks.iter().find(|t| t.id == legacy_task_id).unwrap();
+        assert_eq!(row.status, "completed");
+    }
+    message_env.server.stop();
 }

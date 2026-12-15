@@ -92,6 +92,7 @@ async fn insert_team(services: &aionui_app::AppServices, user_id: &str, team_id:
         project_id: None,
         folder_id: None,
         guardrails_json: None,
+        report_protocol: "message".into(),
     })
     .await
     .unwrap();

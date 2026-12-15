@@ -33,6 +33,7 @@ async fn setup() -> (TaskBoard, aionui_db::Database) {
         project_id: None,
         folder_id: None,
         guardrails_json: None,
+        report_protocol: "message".into(),
     })
     .await
     .unwrap();
