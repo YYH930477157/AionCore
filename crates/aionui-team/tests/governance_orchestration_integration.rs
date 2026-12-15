@@ -410,6 +410,201 @@ async fn team_submit_handoff_atomic_unblock_convoy_sync_and_rework_guardrail() {
     server.stop();
 }
 
+fn tool_json(resp: &Value) -> Value {
+    serde_json::from_str(resp["result"]["content"][0]["text"].as_str().expect("tool text")).expect("tool json")
+}
+
+async fn create_task_via(stream: &mut TcpStream, id: u64, args: Value) -> String {
+    let resp = mcp_call_tool(stream, id, "team_task_create", args).await;
+    assert!(!mcp_is_error(&resp), "create failed: {resp}");
+    tool_json(&resp)["task"]["task_id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn a_verdict_releases_only_on_a_pass_dedupes_retries_and_needs_a_new_round_to_pass() {
+    let db = init_database_memory().await.unwrap();
+    let repo: Arc<dyn ITeamRepository> = Arc::new(SqliteTeamRepository::new(db.pool().clone()));
+    let (user_id, team_id, now) = ("user-v", "team-v", now_ms());
+    let agents = vec![
+        make_agent("lead-1", "Leader", TeammateRole::Lead, "conv-lead", None),
+        make_agent("worker-1", "Alarm Expert", TeammateRole::Teammate, "conv-alarm", None),
+        make_agent(
+            "verifier-1",
+            "Verifier QA",
+            TeammateRole::Teammate,
+            "conv-verifier",
+            None,
+        ),
+    ];
+    repo.create_team(&TeamRow {
+        id: team_id.to_owned(),
+        user_id: user_id.to_owned(),
+        name: "Verify Team".to_owned(),
+        workspace: "/ws/v".to_owned(),
+        workspace_mode: "shared".to_owned(),
+        lead_agent_id: Some("lead-1".to_owned()),
+        agents: serde_json::to_string(&agents).unwrap(),
+        agents_version: "1".to_owned(),
+        session_mode: None,
+        project_id: None,
+        folder_id: None,
+        created_at: now,
+        updated_at: now,
+        guardrails_json: None,
+    })
+    .await
+    .unwrap();
+    let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(RecordingBroadcaster::new());
+    let mailbox = Arc::new(Mailbox::new_for_user(repo.clone(), user_id));
+    let task_board = Arc::new(TaskBoard::new_for_user(repo.clone(), user_id));
+    let scheduler = Arc::new(TeammateManager::new(
+        team_id.to_owned(),
+        user_id.to_owned(),
+        &agents,
+        mailbox.clone(),
+        task_board.clone(),
+        broadcaster.clone(),
+    ));
+    let server = TeamMcpServer::start(
+        "verdict-secret".to_owned(),
+        scheduler.clone(),
+        team_id.to_owned(),
+        broadcaster.clone(),
+        std::sync::Weak::new(),
+    )
+    .await
+    .unwrap();
+    let mut lead = mcp_connect_and_init(server.port(), "verdict-secret", "lead-1").await;
+    let mut worker = mcp_connect_and_init(server.port(), "verdict-secret", "worker-1").await;
+    let mut verifier = mcp_connect_and_init(server.port(), "verdict-secret", "verifier-1").await;
+    let task = |id: &str| {
+        let board = task_board.clone();
+        let id = id.to_owned();
+        async move {
+            board
+                .list_tasks(team_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|t| t.id == id)
+                .unwrap()
+        }
+    };
+
+    let change = create_task_via(&mut lead, 2, json!({ "subject": "[R1] Change", "owner": "worker-1" })).await;
+    let check = create_task_via(
+        &mut lead,
+        3,
+        json!({ "subject": "[R1] Check", "owner": "verifier-1", "blocked_by": [&change] }),
+    )
+    .await;
+    let release = create_task_via(
+        &mut lead,
+        4,
+        json!({ "subject": "[R1] Release note", "owner": "worker-1", "blocked_by": [&check] }),
+    )
+    .await;
+    let passed = mcp_call_tool(
+        &mut worker,
+        5,
+        "team_submit_handoff",
+        json!({ "task_id": &change, "summary": "changed", "status": "passed" }),
+    )
+    .await;
+    assert!(!mcp_is_error(&passed), "{passed}");
+    assert!(task(&check).await.blocked_by.is_empty());
+    mailbox.read_unread(team_id, "lead-1").await.unwrap();
+
+    // Changes requested: the check ends, the release note keeps waiting.
+    let verdict = json!({ "task_id": &check, "summary": "guard missing", "status": "changes_requested" });
+    let resp = mcp_call_tool(&mut verifier, 6, "team_submit_handoff", verdict.clone()).await;
+    assert!(!mcp_is_error(&resp), "{resp}");
+    assert_eq!(tool_json(&resp)["unblocked_task_ids"], json!([]));
+    assert_eq!(task(&check).await.status, aionui_team::TaskStatus::Completed);
+    assert_eq!(task(&release).await.blocked_by, vec![check.clone()]);
+    assert_eq!(mailbox.read_unread(team_id, "lead-1").await.unwrap().len(), 1);
+
+    // A retry of the same verdict changes nothing and reports nothing again.
+    let retry = mcp_call_tool(&mut verifier, 7, "team_submit_handoff", verdict).await;
+    assert!(!mcp_is_error(&retry), "{retry}");
+    assert!(tool_json(&retry)["note"].as_str().unwrap().contains("already recorded"));
+    assert!(mailbox.read_unread(team_id, "lead-1").await.unwrap().is_empty());
+
+    // Turning it into a pass needs a new round.
+    let flip = mcp_call_tool(
+        &mut verifier,
+        8,
+        "team_submit_handoff",
+        json!({ "task_id": &check, "summary": "fine after all", "status": "passed" }),
+    )
+    .await;
+    assert!(mcp_is_error(&flip), "a changes_requested check cannot pass: {flip}");
+    assert_eq!(task(&release).await.blocked_by, vec![check.clone()]);
+
+    // A new round passes and releases two tasks; one of them starts.
+    let recheck = create_task_via(
+        &mut lead,
+        9,
+        json!({ "subject": "[R1] Recheck", "owner": "verifier-1" }),
+    )
+    .await;
+    let notes = create_task_via(
+        &mut lead,
+        10,
+        json!({ "subject": "[R1] Notes", "owner": "worker-1", "blocked_by": [&recheck] }),
+    )
+    .await;
+    let package = create_task_via(
+        &mut lead,
+        11,
+        json!({ "subject": "[R1] Package", "owner": "worker-1", "blocked_by": [&recheck] }),
+    )
+    .await;
+    let pass = mcp_call_tool(
+        &mut verifier,
+        12,
+        "team_submit_handoff",
+        json!({ "task_id": &recheck, "summary": "ok", "status": "passed" }),
+    )
+    .await;
+    assert!(!mcp_is_error(&pass), "{pass}");
+    assert!(task(&notes).await.blocked_by.is_empty());
+    let start = mcp_call_tool(
+        &mut worker,
+        13,
+        "team_task_update",
+        json!({ "task_id": &package, "status": "in_progress" }),
+    )
+    .await;
+    assert!(!mcp_is_error(&start), "{start}");
+
+    // The lead records a later finding on the verifier's task: it stays completed, the notes not
+    // yet started wait again, and the verifier hears which task already started.
+    let withdrawn = mcp_call_tool(
+        &mut lead,
+        14,
+        "team_submit_handoff",
+        json!({ "task_id": &recheck, "summary": "regression found by the user", "status": "changes_requested" }),
+    )
+    .await;
+    assert!(!mcp_is_error(&withdrawn), "{withdrawn}");
+    let result = tool_json(&withdrawn);
+    assert_eq!(result["reblocked_task_ids"], json!([&notes]));
+    assert_eq!(result["already_started_task_ids"], json!([&package]));
+    assert_eq!(task(&recheck).await.status, aionui_team::TaskStatus::Completed);
+    assert_eq!(task(&notes).await.blocked_by, vec![recheck.clone()]);
+    assert!(task(&package).await.blocked_by.is_empty());
+    let verifier_mail = mailbox.read_unread(team_id, "verifier-1").await.unwrap();
+    assert!(
+        verifier_mail
+            .iter()
+            .any(|m| m.content.contains("already_started: [R1] Package")),
+        "{verifier_mail:?}"
+    );
+
+    server.stop();
+}
+
 #[test]
 fn write_guard_enforces_policies_protected_regions_shared_locks_and_path_escapes() {
     let dir = tempfile::tempdir().unwrap();

@@ -48,6 +48,28 @@ pub struct UpdateTaskParams {
     pub metadata: Option<String>,
 }
 
+/// What a structured handoff does to the tasks that wait on the task it reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffDependents {
+    /// The task passed: it no longer blocks its downstream tasks.
+    Release,
+    /// The task ended without passing: its downstream tasks keep waiting on it.
+    Hold,
+    /// An earlier pass no longer stands: downstream tasks not yet started wait on it again.
+    Reblock,
+}
+
+/// A structured handoff to commit in one transaction: the task's new status and metadata, what
+/// happens to its downstream tasks, and the report to the recipient.
+#[derive(Debug, Clone, Copy)]
+pub struct TaskHandoffParams<'a> {
+    pub task_id: &'a str,
+    pub status: &'a str,
+    pub metadata_json: &'a str,
+    pub dependents: HandoffDependents,
+    pub handoff_message: Option<&'a MailboxMessageRow>,
+}
+
 /// Data access abstraction for team collaboration tables.
 ///
 /// Covers three tables: `teams`, `mailbox`, and `team_tasks`.
@@ -245,20 +267,24 @@ pub trait ITeamRepository: Send + Sync {
 
     // ── Atomic Handoff & Convoy Batches (Phase 3) ────────────────────
 
-    /// Atomically updates a task's status & metadata (including structured handoff),
-    /// unblocks any downstream tasks in `blocks` when `status == "completed"`, and
-    /// optionally inserts the handoff mailbox message inside a single transaction.
+    /// Atomically updates a task's status & metadata (including structured handoff), applies
+    /// `dependents` to the downstream tasks in `blocks`, and optionally inserts the handoff
+    /// mailbox message inside a single transaction.
     ///
     /// Returns the IDs of downstream tasks whose `blocked_by` list changed.
     async fn submit_task_handoff(
         &self,
         user_id: &str,
         team_id: &str,
-        task_id: &str,
-        status: &str,
-        metadata_json: &str,
-        handoff_message: Option<&MailboxMessageRow>,
+        params: TaskHandoffParams<'_>,
     ) -> Result<Vec<String>, DbError> {
+        let TaskHandoffParams {
+            task_id,
+            status,
+            metadata_json,
+            dependents,
+            handoff_message,
+        } = params;
         let existing = self
             .find_task_by_id(user_id, team_id, task_id)
             .await?
@@ -274,19 +300,45 @@ pub trait ITeamRepository: Send + Sync {
             },
         )
         .await?;
-        let mut unblocked = Vec::new();
-        if status == "completed" {
-            let blocks: Vec<String> = serde_json::from_str(&existing.blocks).unwrap_or_default();
-            for downstream_id in blocks {
-                self.remove_from_blocked_by(user_id, team_id, &downstream_id, task_id)
+        let mut changed = Vec::new();
+        let blocks: Vec<String> = serde_json::from_str(&existing.blocks).unwrap_or_default();
+        match dependents {
+            HandoffDependents::Release => {
+                for downstream_id in blocks {
+                    self.remove_from_blocked_by(user_id, team_id, &downstream_id, task_id)
+                        .await?;
+                    changed.push(downstream_id);
+                }
+            }
+            HandoffDependents::Hold => {}
+            HandoffDependents::Reblock => {
+                for downstream_id in blocks {
+                    let Some(downstream) = self.find_task_by_id(user_id, team_id, &downstream_id).await? else {
+                        continue;
+                    };
+                    let mut blocked_by: Vec<String> = serde_json::from_str(&downstream.blocked_by).unwrap_or_default();
+                    if downstream.status != "pending" || blocked_by.iter().any(|dep| dep == task_id) {
+                        continue;
+                    }
+                    blocked_by.push(task_id.to_owned());
+                    self.update_task(
+                        user_id,
+                        team_id,
+                        &downstream_id,
+                        &UpdateTaskParams {
+                            blocked_by: Some(serde_json::to_string(&blocked_by).unwrap_or_else(|_| "[]".to_owned())),
+                            ..Default::default()
+                        },
+                    )
                     .await?;
-                unblocked.push(downstream_id);
+                    changed.push(downstream_id);
+                }
             }
         }
         if let Some(msg) = handoff_message {
             self.write_message(user_id, msg).await?;
         }
-        Ok(unblocked)
+        Ok(changed)
     }
 
     /// Inserts or updates a Convoy batch row for a team.

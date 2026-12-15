@@ -3,15 +3,15 @@ use std::sync::Arc;
 use aionui_api_types::{TeamMailboxChange, TeamStructuredHandoff, TeamTaskChange};
 use aionui_common::{generate_id, now_ms};
 use aionui_db::ITeamRepository;
-use aionui_db::UpdateTaskParams;
 use aionui_db::models::{MailboxMessageRow, TeamTaskRow};
+use aionui_db::{HandoffDependents, TaskHandoffParams, UpdateTaskParams};
 use tracing::debug;
 
 use crate::activity_mapping::{mailbox_row_to_response, task_to_response};
 use crate::error::TeamError;
 use crate::events::TeamEventEmitter;
 use crate::governance::TeamGovernanceRegistry;
-use crate::orchestration::TeamTaskOrchestrationMeta;
+use crate::orchestration::{TeamTaskOrchestrationMeta, completion_releases_dependents, stamp_metadata};
 use crate::types::{TaskStatus, TeamTask};
 
 pub struct TaskBoard {
@@ -34,6 +34,15 @@ pub struct TaskUpdate {
     pub owner: Option<String>,
     pub blocked_by: Option<Vec<String>>,
     pub metadata: Option<serde_json::Value>,
+}
+
+/// What a structured handoff changed: the task, the downstream tasks it let start, and the
+/// downstream tasks that wait on it again because an earlier pass no longer stands.
+#[derive(Debug, Clone)]
+pub struct HandoffOutcome {
+    pub task: TeamTask,
+    pub unblocked: Vec<TeamTask>,
+    pub reblocked: Vec<TeamTask>,
 }
 
 impl TaskBoard {
@@ -142,17 +151,18 @@ impl TaskBoard {
         Ok(task)
     }
 
-    /// Atomically commits a structured handoff, transitions the task status,
-    /// unblocks downstream `blocked_by` tasks when `next_status == Completed`,
-    /// and writes the optional handoff mailbox message in a single DB transaction.
+    /// Atomically commits a structured handoff, transitions the task status, applies
+    /// `dependents` to the downstream tasks, and writes the optional handoff mailbox message in
+    /// a single DB transaction.
     pub async fn submit_handoff(
         &self,
         team_id: &str,
         task_id: &str,
         next_status: TaskStatus,
         handoff: TeamStructuredHandoff,
+        dependents: HandoffDependents,
         handoff_message: Option<&MailboxMessageRow>,
-    ) -> Result<(TeamTask, Vec<TeamTask>), TeamError> {
+    ) -> Result<HandoffOutcome, TeamError> {
         let existing_row = self
             .repo
             .find_task_by_id(&self.user_id, team_id, task_id)
@@ -162,18 +172,25 @@ impl TaskBoard {
             existing_row.metadata.as_deref().map(serde_json::from_str).transpose()?;
         let mut meta = TeamTaskOrchestrationMeta::from_metadata(existing_meta_value.as_ref());
         meta.handoff = Some(handoff);
+        let now = now_ms();
+        if next_status == TaskStatus::Completed && existing_row.status != TaskStatus::Completed.to_string() {
+            meta.completed_at = Some(now);
+        }
         let merged = meta.merge_into(existing_meta_value.as_ref());
         let merged_json = serde_json::to_string(&merged)?;
 
-        let unblocked_ids = self
+        let changed_ids = self
             .repo
             .submit_task_handoff(
                 &self.user_id,
                 team_id,
-                task_id,
-                &next_status.to_string(),
-                &merged_json,
-                handoff_message,
+                TaskHandoffParams {
+                    task_id,
+                    status: &next_status.to_string(),
+                    metadata_json: &merged_json,
+                    dependents,
+                    handoff_message,
+                },
             )
             .await?;
 
@@ -192,15 +209,18 @@ impl TaskBoard {
             }
         }
 
-        let mut unblocked_tasks = Vec::with_capacity(unblocked_ids.len());
-        for downstream_id in unblocked_ids {
-            if let Ok(Some(row)) = self.repo.find_task_by_id(&self.user_id, team_id, &downstream_id).await
-                && let Ok(downstream_task) = TeamTask::from_row(&row)
-            {
+        let mut changed_tasks = Vec::with_capacity(changed_ids.len());
+        for downstream_id in changed_ids {
+            let downstream = if dependents == HandoffDependents::Release {
+                self.mark_ready_if_unblocked(team_id, &downstream_id, now).await
+            } else {
+                self.find_task(team_id, &downstream_id).await
+            };
+            if let Some(downstream_task) = downstream {
                 if let Some(events) = &self.events {
                     events.broadcast_task_changed(task_to_response(&downstream_task), TeamTaskChange::Updated);
                 }
-                unblocked_tasks.push(downstream_task);
+                changed_tasks.push(downstream_task);
             }
         }
 
@@ -208,10 +228,49 @@ impl TaskBoard {
             team_id,
             task_id,
             status = %next_status,
-            unblocked_count = unblocked_tasks.len(),
+            ?dependents,
+            changed_count = changed_tasks.len(),
             "atomic task handoff committed"
         );
-        Ok((updated_task, unblocked_tasks))
+        let (unblocked, reblocked) = match dependents {
+            HandoffDependents::Reblock => (Vec::new(), changed_tasks),
+            _ => (changed_tasks, Vec::new()),
+        };
+        Ok(HandoffOutcome {
+            task: updated_task,
+            unblocked,
+            reblocked,
+        })
+    }
+
+    async fn find_task(&self, team_id: &str, task_id: &str) -> Option<TeamTask> {
+        let row = self
+            .repo
+            .find_task_by_id(&self.user_id, team_id, task_id)
+            .await
+            .ok()??;
+        TeamTask::from_row(&row).ok()
+    }
+
+    /// Re-reads a downstream task after one of its blockers cleared and, when none is left,
+    /// records when it became ready: a verification only covers work completed before that.
+    /// Best effort: a missing stamp makes the verification count from its creation instead.
+    async fn mark_ready_if_unblocked(&self, team_id: &str, task_id: &str, now: i64) -> Option<TeamTask> {
+        let task = self.find_task(team_id, task_id).await?;
+        if !task.blocked_by.is_empty() || matches!(task.status, TaskStatus::Completed | TaskStatus::Deleted) {
+            return Some(task);
+        }
+        let params = UpdateTaskParams {
+            metadata: serde_json::to_string(&stamp_metadata(task.metadata.as_ref(), "ready_at", now)).ok(),
+            ..Default::default()
+        };
+        if let Err(error) = self.repo.update_task(&self.user_id, team_id, task_id, &params).await {
+            tracing::warn!(team_id, task_id, error = %error, "failed to record when the task became ready");
+            return Some(task);
+        }
+        let task = self.find_task(team_id, task_id).await.unwrap_or(task);
+        self.note_task(&task);
+        Some(task)
     }
 
     pub async fn update_task(&self, team_id: &str, task_id: &str, update: &TaskUpdate) -> Result<TeamTask, TeamError> {
@@ -221,18 +280,37 @@ impl TaskBoard {
             .await?
             .ok_or_else(|| TeamError::TaskNotFound(task_id.to_owned()))?;
 
+        let existing_metadata: Option<serde_json::Value> =
+            existing.metadata.as_deref().map(serde_json::from_str).transpose()?;
+        let now = now_ms();
+        let was_completed = existing.status == TaskStatus::Completed.to_string();
+        let releases =
+            completion_releases_dependents(update.metadata.as_ref().or(existing_metadata.as_ref()), was_completed);
+        let mut metadata = update.metadata.clone();
+        if update.status == Some(TaskStatus::Completed) && !was_completed {
+            let base = metadata.as_ref().or(existing_metadata.as_ref());
+            metadata = Some(stamp_metadata(base, "completed_at", now));
+        }
+        let had_blockers = serde_json::from_str::<Vec<String>>(&existing.blocked_by).is_ok_and(|deps| !deps.is_empty());
+        if had_blockers && update.blocked_by.as_ref().is_some_and(Vec::is_empty) {
+            let base = metadata.as_ref().or(existing_metadata.as_ref());
+            metadata = Some(stamp_metadata(base, "ready_at", now));
+        }
+
         let params = UpdateTaskParams {
             status: update.status.map(|s| s.to_string()),
             description: update.description.clone(),
             owner: update.owner.clone(),
             blocked_by: update.blocked_by.as_ref().map(serde_json::to_string).transpose()?,
-            metadata: update.metadata.as_ref().map(serde_json::to_string).transpose()?,
+            metadata: metadata.as_ref().map(serde_json::to_string).transpose()?,
         };
 
         self.repo.update_task(&self.user_id, team_id, task_id, &params).await?;
 
-        if update.status == Some(TaskStatus::Completed) {
-            self.check_unblocks(team_id, task_id, &existing).await?;
+        // A check that asked for changes ends without letting its downstream tasks start, also
+        // when it is marked completed again; a change sent back and then completed lets them.
+        if update.status == Some(TaskStatus::Completed) && releases {
+            self.check_unblocks(team_id, task_id, &existing, now).await?;
         }
 
         let updated = self
@@ -264,9 +342,17 @@ impl TaskBoard {
         team_id: &str,
         completed_task_id: &str,
         completed_row: &TeamTaskRow,
+        now: i64,
     ) -> Result<(), TeamError> {
         let blocks: Vec<String> = serde_json::from_str(&completed_row.blocks)?;
         for downstream_id in &blocks {
+            let waits = self
+                .find_task(team_id, downstream_id)
+                .await
+                .is_some_and(|task| task.blocked_by.iter().any(|dep| dep == completed_task_id));
+            if !waits {
+                continue;
+            }
             self.repo
                 .remove_from_blocked_by(&self.user_id, team_id, downstream_id, completed_task_id)
                 .await?;
@@ -279,9 +365,8 @@ impl TaskBoard {
             // activity board and the downstream-owner wake path both observe it
             // is now (potentially) actionable. Non-fatal: a missing row or parse
             // failure must not abort the completing task's own update.
-            if let Some(events) = &self.events
-                && let Ok(Some(row)) = self.repo.find_task_by_id(&self.user_id, team_id, downstream_id).await
-                && let Ok(task) = TeamTask::from_row(&row)
+            if let Some(task) = self.mark_ready_if_unblocked(team_id, downstream_id, now).await
+                && let Some(events) = &self.events
             {
                 events.broadcast_task_changed(task_to_response(&task), TeamTaskChange::Updated);
             }
@@ -761,5 +846,133 @@ mod tests {
 
         let tasks = board.list_tasks("t1").await.unwrap();
         assert_eq!(tasks.len(), 2);
+    }
+
+    fn meta_i64(task: &TeamTask, key: &str) -> Option<i64> {
+        task.metadata
+            .as_ref()
+            .and_then(|meta| meta.get(key))
+            .and_then(serde_json::Value::as_i64)
+    }
+
+    fn changes_requested(task_id: &str) -> TeamStructuredHandoff {
+        TeamStructuredHandoff {
+            task_id: task_id.to_owned(),
+            status: aionui_api_types::TeamHandoffStatus::ChangesRequested,
+            summary: "guard missing".into(),
+            files_changed: vec![],
+            interfaces: vec![],
+            evidence: vec![],
+            card_updated: None,
+            open_questions: vec![],
+            concerns: vec![],
+            submitted_at: Some(now_ms()),
+        }
+    }
+
+    fn completed() -> TaskUpdate {
+        TaskUpdate {
+            status: Some(TaskStatus::Completed),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn completing_a_task_records_when_and_readies_the_task_waiting_on_it() {
+        let repo = Arc::new(MockTeamRepo::new());
+        let board = TaskBoard::new(repo);
+        let change = create_simple_task(&board, "t1", "[R1] Change").await;
+        let other = create_simple_task(&board, "t1", "[R1] Other change").await;
+        let check = board
+            .create_task("t1", "[R1] Check", None, None, &[change.id.clone(), other.id.clone()])
+            .await
+            .unwrap();
+
+        let done = board.update_task("t1", &change.id, &completed()).await.unwrap();
+        let first_completion = meta_i64(&done, "completed_at").expect("completion time");
+        let check_now = board.find_task("t1", &check.id).await.unwrap();
+        assert_eq!(check_now.blocked_by, vec![other.id.clone()]);
+        assert_eq!(
+            meta_i64(&check_now, "ready_at"),
+            None,
+            "still waits on the other change"
+        );
+
+        board.update_task("t1", &other.id, &completed()).await.unwrap();
+        let check_now = board.find_task("t1", &check.id).await.unwrap();
+        assert!(check_now.blocked_by.is_empty());
+        let ready = meta_i64(&check_now, "ready_at").expect("ready time");
+        assert!(ready >= first_completion);
+
+        // Completing it again keeps the first completion time and does not move the check.
+        let again = board.update_task("t1", &change.id, &completed()).await.unwrap();
+        assert_eq!(meta_i64(&again, "completed_at"), Some(first_completion));
+        let check_now = board.find_task("t1", &check.id).await.unwrap();
+        assert_eq!(meta_i64(&check_now, "ready_at"), Some(ready));
+    }
+
+    #[tokio::test]
+    async fn a_check_that_asked_for_changes_does_not_release_the_task_waiting_on_it() {
+        let repo = Arc::new(MockTeamRepo::new());
+        let board = TaskBoard::new(repo);
+        let check = create_simple_task(&board, "t1", "[R1] Check").await;
+        let release = board
+            .create_task("t1", "[R1] Release", None, None, std::slice::from_ref(&check.id))
+            .await
+            .unwrap();
+        let outcome = board
+            .submit_handoff(
+                "t1",
+                &check.id,
+                TaskStatus::Completed,
+                changes_requested(&check.id),
+                HandoffDependents::Hold,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.task.status, TaskStatus::Completed);
+        assert!(outcome.unblocked.is_empty());
+        assert!(meta_i64(&outcome.task, "completed_at").is_some());
+
+        // Marking it completed again by hand does not release it either.
+        board.update_task("t1", &check.id, &completed()).await.unwrap();
+        let release_now = board.find_task("t1", &release.id).await.unwrap();
+        assert_eq!(release_now.blocked_by, vec![check.id.clone()]);
+    }
+
+    #[tokio::test]
+    async fn a_change_sent_back_and_then_completed_releases_the_task_waiting_on_it() {
+        let repo = Arc::new(MockTeamRepo::new());
+        let board = TaskBoard::new(repo);
+        let change = create_simple_task(&board, "t1", "[R1] Change").await;
+        let next = board
+            .create_task("t1", "[R1] Next", None, None, std::slice::from_ref(&change.id))
+            .await
+            .unwrap();
+        board.update_task("t1", &change.id, &completed()).await.unwrap();
+        assert!(board.find_task("t1", &next.id).await.unwrap().blocked_by.is_empty());
+
+        // The lead reviews the change and sends it back: it reopens and the next task waits again.
+        let sent_back = board
+            .submit_handoff(
+                "t1",
+                &change.id,
+                TaskStatus::InProgress,
+                changes_requested(&change.id),
+                HandoffDependents::Reblock,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent_back.task.status, TaskStatus::InProgress);
+        assert_eq!(
+            board.find_task("t1", &next.id).await.unwrap().blocked_by,
+            vec![change.id.clone()]
+        );
+
+        // The member corrects it and marks it completed without a new handoff.
+        board.update_task("t1", &change.id, &completed()).await.unwrap();
+        assert!(board.find_task("t1", &next.id).await.unwrap().blocked_by.is_empty());
     }
 }

@@ -22,7 +22,9 @@ use aionui_db::models::TeamRequirementConfirmationRow;
 use serde_json::{Value, json};
 
 use crate::error::TeamError;
-use crate::orchestration::{TeamTaskOrchestrationMeta, extract_task_requirement_keys, requirement_items_by_key};
+use crate::orchestration::{
+    TeamTaskOrchestrationMeta, extract_task_requirement_keys, is_verifier_agent, requirement_items_by_key,
+};
 use crate::scheduler::TeammateManager;
 use crate::service::TeamSessionService;
 use crate::session::{AskReply, TeamSession, reply_result};
@@ -200,6 +202,8 @@ pub struct GateState {
     pub items: BTreeMap<String, TeamRequirementItem>,
     /// The rework limit the gate enforces; `None` when the gate is off or has no limit.
     pub rework_limit: Option<u32>,
+    /// Whether the team has a verifier, whose pass a requirement needs to be done.
+    pub has_verifier: bool,
 }
 
 impl GateState {
@@ -444,7 +448,18 @@ pub fn apply_confirmation(
 pub fn check_task_gate(state: &GateState, keys: &[String]) -> Result<(), String> {
     for key in keys {
         if state.is_finished(key) {
-            return Err(format!("{} The task was not assigned.", state.finished_note(key)));
+            let accepted = state.confirmations.get(key).is_some_and(|c| c.accepted_at.is_some());
+            let verdict_hint = if accepted || !state.has_verifier {
+                ""
+            } else {
+                " If the verifier asked for changes only in a message, record that verdict first: call \
+                 team_submit_handoff on the verification task with status changes_requested, then assign the \
+                 correction."
+            };
+            return Err(format!(
+                "{}{verdict_hint} The task was not assigned.",
+                state.finished_note(key)
+            ));
         }
         if !state.is_confirmed(key) {
             return Err(format!(
@@ -498,6 +513,7 @@ async fn load_gate_state(
             .collect(),
         items: requirement_items_by_key(tasks, agents),
         rework_limit,
+        has_verifier: agents.iter().any(is_verifier_agent),
     })
 }
 
@@ -667,6 +683,23 @@ pub fn unplanned_note(keys: &[String]) -> String {
     )
 }
 
+/// Why the user's decision on `key` cannot be recorded, if it cannot. A plain acceptance needs
+/// the requirement done: all its tasks completed and, in a team with a verifier, a pass that
+/// covers its latest change. Accepting anyway stays open as a waiver.
+pub fn review_refusal(state: &GateState, key: &str, decision: TeamRequirementDecision) -> Option<String> {
+    let Some(item) = state.items.get(key) else {
+        return Some(format!("{key} has no tasks to review"));
+    };
+    (decision == TeamRequirementDecision::Accept && item.stage != TeamRequirementStage::Done).then(|| {
+        let missing = if state.has_verifier {
+            "no passing check covers its latest change"
+        } else {
+            "some of its tasks are still open or blocked"
+        };
+        format!("{key} is not done yet: {missing}. Send it back for changes, or accept it anyway.")
+    })
+}
+
 /// Applies the user's review of a finished requirement to its confirmation. When the user sends
 /// it back with a note, the note joins the record, so the correction task's brief carries the
 /// user's latest words rather than only the confirmation they replace.
@@ -744,8 +777,8 @@ pub(crate) async fn review_requirement(
     let agents = scheduler.list_agents().await;
     let tasks = scheduler.list_tasks().await?;
     let state = load_gate_state(service, &user_id, team_id, &tasks, &agents).await?;
-    if !state.items.contains_key(&key) {
-        return Err(TeamError::InvalidRequest(format!("{key} has no tasks to review")));
+    if let Some(refusal) = review_refusal(&state, &key, decision) {
+        return Err(TeamError::InvalidRequest(refusal));
     }
     let now = now_ms();
     let confirmation = apply_review(&state, &key, decision, note, now);
@@ -875,6 +908,7 @@ mod tests {
             confirmations: confirmations.into_iter().map(|c| (c.key.clone(), c)).collect(),
             items: items.into_iter().map(|i| (i.key.clone(), i)).collect(),
             rework_limit,
+            has_verifier: true,
         }
     }
 
@@ -1193,6 +1227,77 @@ mod tests {
         );
         assert!(unplanned_note(&keys(&["R1", "R4"])).contains("R1, R4 are confirmed"));
         assert!(unplanned_note(&keys(&["R1"])).contains("R1 is confirmed"));
+    }
+
+    #[test]
+    fn a_plain_acceptance_needs_the_requirement_done() {
+        let verifying = state(
+            vec![confirmation("R1", 1, Some(5), 0)],
+            vec![item("R1", TeamRequirementStage::Verifying, 1)],
+            None,
+        );
+        let refusal = review_refusal(&verifying, "R1", TeamRequirementDecision::Accept).expect("refused");
+        assert!(refusal.contains("R1 is not done yet"), "{refusal}");
+        assert_eq!(review_refusal(&verifying, "R1", TeamRequirementDecision::Waive), None);
+        assert_eq!(review_refusal(&verifying, "R1", TeamRequirementDecision::Changes), None);
+        assert_eq!(
+            review_refusal(&verifying, "R2", TeamRequirementDecision::Waive).as_deref(),
+            Some("R2 has no tasks to review")
+        );
+
+        let done = state(Vec::new(), vec![item("R1", TeamRequirementStage::Done, 0)], None);
+        assert_eq!(review_refusal(&done, "R1", TeamRequirementDecision::Accept), None);
+
+        let without_verifier = GateState {
+            has_verifier: false,
+            ..state(
+                Vec::new(),
+                vec![item("R1", TeamRequirementStage::Implementing, 0)],
+                None,
+            )
+        };
+        assert_eq!(
+            review_refusal(&without_verifier, "R1", TeamRequirementDecision::Accept).as_deref(),
+            Some(
+                "R1 is not done yet: some of its tasks are still open or blocked. Send it back for changes, or accept it anyway."
+            )
+        );
+    }
+
+    #[test]
+    fn a_finished_refusal_tells_the_lead_how_to_record_a_verdict_sent_by_message() {
+        let done = state(
+            vec![confirmation("R1", 1, Some(5), 0)],
+            vec![item("R1", TeamRequirementStage::Done, 0)],
+            None,
+        );
+        let refusal = check_task_gate(&done, &keys(&["R1"])).unwrap_err();
+        assert!(
+            refusal.starts_with("R1 is finished: all its tasks are done."),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains("team_submit_handoff on the verification task"),
+            "{refusal}"
+        );
+
+        let mut accepted = confirmation("R1", 1, Some(5), 0);
+        accepted.accepted_at = Some(9);
+        let refusal = check_task_gate(&state(vec![accepted], Vec::new(), None), &keys(&["R1"])).unwrap_err();
+        assert!(
+            !refusal.contains("team_submit_handoff"),
+            "an accepted requirement is not reopened: {refusal}"
+        );
+
+        let without_verifier = GateState {
+            has_verifier: false,
+            ..done
+        };
+        let refusal = check_task_gate(&without_verifier, &keys(&["R1"])).unwrap_err();
+        assert!(
+            !refusal.contains("verifier"),
+            "a team without a verifier gets no verdict to record: {refusal}"
+        );
     }
 
     #[test]

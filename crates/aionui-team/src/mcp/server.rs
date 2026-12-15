@@ -1288,9 +1288,8 @@ async fn exec_task_create(
             .filter(|k| !k.is_empty()),
         kind,
         batch_id: input.batch_id.map(|b| b.trim().to_owned()).filter(|b| !b.is_empty()),
-        delivery_stage: None,
-        handoff: None,
         resource_locks: input.resource_locks.unwrap_or_default(),
+        ..Default::default()
     };
     if let Some(svc) = service.upgrade() {
         let keys = crate::orchestration::requirement_keys_for(&input.subject, meta.requirement_key.as_deref());
@@ -1434,8 +1433,9 @@ async fn exec_submit_handoff(
         .await
         .map_err(|e| ToolCallError::from_message(e.to_string()))?;
     let existing = all_tasks
-        .into_iter()
+        .iter()
         .find(|t| t.id == input.task_id)
+        .cloned()
         .ok_or_else(|| ToolCallError::from_message(format!("Task not found: {}", input.task_id)))?;
 
     if caller_role != TeammateRole::Lead && existing.owner.as_deref().is_some_and(|owner| owner != caller_slot_id) {
@@ -1445,18 +1445,63 @@ async fn exec_submit_handoff(
         )));
     }
 
-    let caller_is_verifier = scheduler
-        .get_agent(caller_slot_id)
+    // The verdict belongs to the task, so the lead can record it on the verifier's task.
+    let judged_slot = existing.owner.as_deref().unwrap_or(caller_slot_id);
+    let task_is_verification = scheduler
+        .get_agent(judged_slot)
         .await
         .map(|agent| crate::orchestration::is_verifier_agent(&agent))
         .unwrap_or(false);
+    let previous = crate::orchestration::TeamTaskOrchestrationMeta::from_metadata(existing.metadata.as_ref()).handoff;
+    let was_completed = existing.status == TaskStatus::Completed;
+
+    // A retry of the verdict already recorded changes nothing and reports nothing again.
+    if was_completed && let Some(previous) = previous.as_ref().filter(|previous| previous.status == input.status) {
+        return json_text(&json!({
+            "status": "ok",
+            "task": task_json(&existing),
+            "handoff": previous,
+            "unblocked_task_ids": [],
+            "note": "This verdict was already recorded for the task: nothing changed and no report was sent again.",
+        }));
+    }
+    if was_completed
+        && previous
+            .as_ref()
+            .is_some_and(|previous| previous.status == aionui_api_types::TeamHandoffStatus::ChangesRequested)
+        && input.status == aionui_api_types::TeamHandoffStatus::Passed
+    {
+        return Err(ToolCallError::guidance(format!(
+            "Task {} already asks for changes, so it cannot pass any more. A pass belongs to a new round: once the \
+             correction is done, the lead creates a new verification task. Nothing was changed.",
+            existing.id
+        )));
+    }
 
     let next_status = match input.status {
         aionui_api_types::TeamHandoffStatus::Passed => TaskStatus::Completed,
-        aionui_api_types::TeamHandoffStatus::ChangesRequested if caller_is_verifier => TaskStatus::Completed,
+        aionui_api_types::TeamHandoffStatus::ChangesRequested if task_is_verification => TaskStatus::Completed,
         aionui_api_types::TeamHandoffStatus::Blocked | aionui_api_types::TeamHandoffStatus::ChangesRequested => {
             TaskStatus::InProgress
         }
+    };
+    // Only a pass lets downstream tasks start. A verdict that withdraws an earlier completion
+    // makes the downstream tasks not yet started wait again; those already started go on.
+    let dependents = if input.status == aionui_api_types::TeamHandoffStatus::Passed {
+        aionui_db::HandoffDependents::Release
+    } else if was_completed {
+        aionui_db::HandoffDependents::Reblock
+    } else {
+        aionui_db::HandoffDependents::Hold
+    };
+    let started_downstream: Vec<&TeamTask> = if dependents == aionui_db::HandoffDependents::Reblock {
+        all_tasks
+            .iter()
+            .filter(|task| existing.blocks.contains(&task.id))
+            .filter(|task| matches!(task.status, TaskStatus::InProgress | TaskStatus::Completed))
+            .collect()
+    } else {
+        Vec::new()
     };
 
     let now = aionui_common::now_ms();
@@ -1485,23 +1530,41 @@ async fn exec_submit_handoff(
             .map(|a| a.slot_id)
     };
 
+    let mut content = crate::orchestration::format_handoff_mailbox_content(&existing, &handoff);
+    if !started_downstream.is_empty() {
+        let started: Vec<String> = started_downstream
+            .iter()
+            .map(|task| format!("{} (task_id: {})", task.subject, task.id))
+            .collect();
+        content.push_str(&format!(
+            "\nalready_started: {} (these began on the earlier result and were not stopped)",
+            started.join("; ")
+        ));
+    }
     let handoff_msg_row = recipient.as_ref().map(|to_slot| aionui_db::models::MailboxMessageRow {
         id: aionui_common::generate_id(),
         team_id: team_id.to_owned(),
         to_agent_id: to_slot.clone(),
         from_agent_id: caller_slot_id.to_owned(),
         msg_type: "message".to_owned(),
-        content: crate::orchestration::format_handoff_mailbox_content(&existing, &handoff),
+        content,
         summary: Some(handoff.summary.chars().take(120).collect()),
         files: None,
         read: false,
         created_at: now,
     });
 
-    let (updated_task, unblocked_tasks) = scheduler
-        .submit_handoff(&existing.id, next_status, handoff.clone(), handoff_msg_row.as_ref())
+    let outcome = scheduler
+        .submit_handoff(
+            &existing.id,
+            next_status,
+            handoff.clone(),
+            dependents,
+            handoff_msg_row.as_ref(),
+        )
         .await
         .map_err(|e| ToolCallError::from_message(e.to_string()))?;
+    let updated_task = outcome.task;
 
     if let Some(svc) = service.upgrade() {
         svc.governance().reset_idle_poll_counter(team_id, caller_slot_id);
@@ -1519,7 +1582,7 @@ async fn exec_submit_handoff(
         svc.sync_batches_best_effort(team_id).await;
     }
 
-    for downstream in &unblocked_tasks {
+    for downstream in &outcome.unblocked {
         maybe_notify_task_owner(scheduler, service, team_id, caller_slot_id, downstream, "unblock").await;
     }
 
@@ -1527,7 +1590,9 @@ async fn exec_submit_handoff(
         "status": "ok",
         "task": task_json(&updated_task),
         "handoff": handoff,
-        "unblocked_task_ids": unblocked_tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        "unblocked_task_ids": outcome.unblocked.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        "reblocked_task_ids": outcome.reblocked.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        "already_started_task_ids": started_downstream.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
     }))
 }
 

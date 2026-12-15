@@ -1327,10 +1327,13 @@ async fn submit_task_handoff_atomically_completes_unblocks_and_writes_mail() {
         .submit_task_handoff(
             DEFAULT_USER_ID,
             "t-h",
-            "tk-up",
-            "completed",
-            r#"{"handoff":{"task_id":"tk-up","status":"passed","summary":"done","files_changed":["src/a.c"]}}"#,
-            Some(&mail),
+            aionui_db::TaskHandoffParams {
+                task_id: "tk-up",
+                status: "completed",
+                metadata_json: r#"{"handoff":{"task_id":"tk-up","status":"passed","summary":"done","files_changed":["src/a.c"]}}"#,
+                dependents: aionui_db::HandoffDependents::Release,
+                handoff_message: Some(&mail),
+            },
         )
         .await
         .unwrap();
@@ -1354,6 +1357,108 @@ async fn submit_task_handoff_atomically_completes_unblocks_and_writes_mail() {
     let unread = repo.peek_unread(DEFAULT_USER_ID, "t-h", "a1").await.unwrap();
     assert_eq!(unread.len(), 1);
     assert_eq!(unread[0].id, "msg-h1");
+}
+
+#[tokio::test]
+async fn a_handoff_that_does_not_pass_holds_and_reblocks_downstream_tasks() {
+    use aionui_db::HandoffDependents;
+
+    let (repo, _db) = repo().await;
+    repo.create_team(&make_team("t-v", "Verify Team")).await.unwrap();
+
+    let mut verify = make_task("tk-verify", "t-v", "[R1] Verify alarm");
+    verify.blocks = r#"["tk-waiting","tk-started"]"#.into();
+    let mut waiting = make_task("tk-waiting", "t-v", "[R1] Release note");
+    waiting.blocked_by = r#"["tk-verify"]"#.into();
+    let mut started = make_task("tk-started", "t-v", "[R1] Package firmware");
+    started.blocked_by = r#"["tk-verify"]"#.into();
+    for task in [&verify, &waiting, &started] {
+        repo.create_task(DEFAULT_USER_ID, task).await.unwrap();
+    }
+
+    // Changes requested: the verification ends, its downstream tasks keep waiting.
+    let held = repo
+        .submit_task_handoff(
+            DEFAULT_USER_ID,
+            "t-v",
+            aionui_db::TaskHandoffParams {
+                task_id: "tk-verify",
+                status: "completed",
+                metadata_json: r#"{"handoff":{"task_id":"tk-verify","status":"changes_requested","summary":"guard missing"}}"#,
+                dependents: HandoffDependents::Hold,
+                handoff_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(held.is_empty());
+    let verify_after = repo
+        .find_task_by_id(DEFAULT_USER_ID, "t-v", "tk-verify")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(verify_after.status, "completed");
+    for id in ["tk-waiting", "tk-started"] {
+        let row = repo.find_task_by_id(DEFAULT_USER_ID, "t-v", id).await.unwrap().unwrap();
+        assert_eq!(row.blocked_by, r#"["tk-verify"]"#, "{id} still waits");
+    }
+
+    // Released by a pass, one downstream task starts; then the pass is withdrawn.
+    repo.submit_task_handoff(
+        DEFAULT_USER_ID,
+        "t-v",
+        aionui_db::TaskHandoffParams {
+            task_id: "tk-verify",
+            status: "completed",
+            metadata_json: r#"{"handoff":{"task_id":"tk-verify","status":"passed","summary":"ok"}}"#,
+            dependents: HandoffDependents::Release,
+            handoff_message: None,
+        },
+    )
+    .await
+    .unwrap();
+    repo.update_task(
+        DEFAULT_USER_ID,
+        "t-v",
+        "tk-started",
+        &aionui_db::UpdateTaskParams {
+            status: Some("in_progress".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let reblocked = repo
+        .submit_task_handoff(
+            DEFAULT_USER_ID,
+            "t-v",
+            aionui_db::TaskHandoffParams {
+                task_id: "tk-verify",
+                status: "completed",
+                metadata_json: r#"{"handoff":{"task_id":"tk-verify","status":"changes_requested","summary":"regression"}}"#,
+                dependents: HandoffDependents::Reblock,
+                handoff_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reblocked,
+        vec!["tk-waiting".to_string()],
+        "only the task not yet started waits again"
+    );
+    let waiting_after = repo
+        .find_task_by_id(DEFAULT_USER_ID, "t-v", "tk-waiting")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(waiting_after.blocked_by, r#"["tk-verify"]"#);
+    let started_after = repo
+        .find_task_by_id(DEFAULT_USER_ID, "t-v", "tk-started")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(started_after.blocked_by, "[]");
 }
 
 #[tokio::test]

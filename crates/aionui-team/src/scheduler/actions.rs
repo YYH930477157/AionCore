@@ -33,10 +33,18 @@ impl TeammateManager {
         task_id: &str,
         next_status: crate::types::TaskStatus,
         handoff: aionui_api_types::TeamStructuredHandoff,
+        dependents: aionui_db::HandoffDependents,
         handoff_message: Option<&aionui_db::models::MailboxMessageRow>,
-    ) -> Result<(crate::types::TeamTask, Vec<crate::types::TeamTask>), TeamError> {
+    ) -> Result<crate::task_board::HandoffOutcome, TeamError> {
         self.task_board
-            .submit_handoff(&self.team_id, task_id, next_status, handoff, handoff_message)
+            .submit_handoff(
+                &self.team_id,
+                task_id,
+                next_status,
+                handoff,
+                dependents,
+                handoff_message,
+            )
             .await
     }
 

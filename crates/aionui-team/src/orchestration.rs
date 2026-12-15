@@ -34,6 +34,13 @@ pub struct TeamTaskOrchestrationMeta {
     pub handoff: Option<TeamStructuredHandoff>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resource_locks: Vec<String>,
+    /// When the task last became completed (ms). Written by the task board.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<i64>,
+    /// When the task's last blocker was cleared (ms). A task created without blockers is ready
+    /// from its creation and carries none. Written by the task board.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_at: Option<i64>,
 }
 
 /// Task kind of a read-only evaluation: it changes no file and is not a correction round.
@@ -77,8 +84,35 @@ impl TeamTaskOrchestrationMeta {
         {
             map.insert("resource_locks".into(), val);
         }
+        if let Some(at) = self.completed_at {
+            map.insert("completed_at".into(), Value::from(at));
+        }
+        if let Some(at) = self.ready_at {
+            map.insert("ready_at".into(), Value::from(at));
+        }
         Value::Object(map)
     }
+
+    /// The latest structured verdict on the task, if any.
+    pub fn handoff_status(&self) -> Option<TeamHandoffStatus> {
+        self.handoff.as_ref().map(|handoff| handoff.status)
+    }
+}
+
+/// `metadata` with `key` set to `at`, keeping every other field.
+pub fn stamp_metadata(metadata: Option<&Value>, key: &str, at: i64) -> Value {
+    let mut map = metadata.and_then(Value::as_object).cloned().unwrap_or_default();
+    map.insert(key.to_owned(), Value::from(at));
+    Value::Object(map)
+}
+
+/// Whether marking a task completed lets its downstream tasks start. A task already completed
+/// whose latest verdict asks for changes, such as a check that failed, keeps them waiting. A task
+/// sent back for changes and completed later carries the correction, so it lets them start.
+pub fn completion_releases_dependents(metadata: Option<&Value>, was_completed: bool) -> bool {
+    !was_completed
+        || TeamTaskOrchestrationMeta::from_metadata(metadata).handoff_status()
+            != Some(TeamHandoffStatus::ChangesRequested)
 }
 
 fn bracket_req_regex() -> &'static Regex {
@@ -266,6 +300,7 @@ pub async fn sync_team_batches(
         .map(|a| a.slot_id.as_str())
         .collect();
     let has_verifier = !verifier_slots.is_empty();
+    let related = related_work_by_key(&by_req, &leader_slots, &verifier_slots);
 
     let batch_id = batch_id_hint.unwrap_or_else(|| format!("batch-{team_id}"));
     let max_concurrent = governance
@@ -286,6 +321,7 @@ pub async fn sync_team_batches(
             &leader_slots,
             &verifier_slots,
             has_verifier,
+            related.get(&req_key).map_or(&[][..], Vec::as_slice),
         );
         let confirmation = confirmations.get(&req_key);
         let rework_base = confirmation.map_or(0, |row| u32::try_from(row.rework_base.max(0)).unwrap_or(u32::MAX));
@@ -377,6 +413,78 @@ pub async fn sync_team_batches(
     Ok(Some(state))
 }
 
+/// A task that changes the project for a requirement: not a verification, not a read-only
+/// evaluation, and not the lead's own bookkeeping.
+fn is_work_task(task: &TeamTask, leader_slots: &BTreeSet<&str>, verifier_slots: &BTreeSet<&str>) -> bool {
+    let owner = task.owner.as_deref();
+    !owner.is_some_and(|slot| verifier_slots.contains(slot) || leader_slots.contains(slot))
+        && !TeamTaskOrchestrationMeta::from_metadata(task.metadata.as_ref()).is_evaluation()
+}
+
+/// For each requirement, the work tasks of the other requirements it shares a work task with:
+/// a correction made for one of them may change the code they share.
+fn related_work_by_key(
+    by_req: &BTreeMap<String, Vec<TeamTask>>,
+    leader_slots: &BTreeSet<&str>,
+    verifier_slots: &BTreeSet<&str>,
+) -> HashMap<String, Vec<TeamTask>> {
+    let mut related: HashMap<String, Vec<TeamTask>> = HashMap::new();
+    for (key, tasks) in by_req {
+        let partners: BTreeSet<String> = tasks
+            .iter()
+            .filter(|task| is_work_task(task, leader_slots, verifier_slots))
+            .flat_map(extract_task_requirement_keys)
+            .filter(|other| other != key)
+            .collect();
+        let mut work: Vec<TeamTask> = Vec::new();
+        for partner in &partners {
+            for task in by_req.get(partner).into_iter().flatten() {
+                let shared_with_key = extract_task_requirement_keys(task).iter().any(|k| k == key);
+                if !shared_with_key
+                    && is_work_task(task, leader_slots, verifier_slots)
+                    && !work.iter().any(|seen| seen.id == task.id)
+                {
+                    work.push(task.clone());
+                }
+            }
+        }
+        if !work.is_empty() {
+            related.insert(key.clone(), work);
+        }
+    }
+    related
+}
+
+/// When a verification started covering the work: when its last blocker cleared, or its
+/// creation when it had none.
+fn verification_start(verification: &TeamTask) -> i64 {
+    TeamTaskOrchestrationMeta::from_metadata(verification.metadata.as_ref())
+        .ready_at
+        .unwrap_or(verification.created_at)
+}
+
+/// Whether `work` was completed after `verification` started, so the verification did not see it.
+fn completed_after(work: &TeamTask, verification: &TeamTask, start: i64) -> bool {
+    if work.status != TaskStatus::Completed {
+        return false;
+    }
+    match TeamTaskOrchestrationMeta::from_metadata(work.metadata.as_ref()).completed_at {
+        Some(at) => at > start,
+        // Completed before completion times were recorded: only work created later is newer.
+        None => work.created_at > verification.created_at,
+    }
+}
+
+/// Whether a verification still covers the requirement: no work of its own was completed after
+/// it started, and no correction was made since then on a requirement sharing its work.
+fn verification_is_current(verification: &TeamTask, own_work: &[&TeamTask], related_work: &[TeamTask]) -> bool {
+    let start = verification_start(verification);
+    !own_work.iter().any(|work| completed_after(work, verification, start))
+        && !related_work
+            .iter()
+            .any(|work| work.created_at > start && completed_after(work, verification, start))
+}
+
 fn build_requirement_item(
     batch_id: &str,
     req_key: &str,
@@ -384,6 +492,7 @@ fn build_requirement_item(
     leader_slots: &BTreeSet<&str>,
     verifier_slots: &BTreeSet<&str>,
     has_verifier: bool,
+    related_work: &[TeamTask],
 ) -> TeamRequirementItem {
     let mut owners: Vec<String> = Vec::new();
     let mut task_ids: Vec<String> = Vec::new();
@@ -396,7 +505,7 @@ fn build_requirement_item(
     let mut changes_requested_count: u32 = 0;
     let mut latest_bad_at: i64 = -1;
     let mut latest_bad = false;
-    let mut verifier_passed = false;
+    let mut verifier_passes: Vec<(&TeamTask, i64)> = Vec::new();
 
     for task in tasks {
         task_ids.push(task.id.clone());
@@ -442,15 +551,36 @@ fn build_requirement_item(
                     }
                 }
                 TeamHandoffStatus::Passed => {
-                    if is_verifier && ts >= latest_bad_at {
-                        verifier_passed = true;
-                        latest_bad = false;
+                    if is_verifier {
+                        verifier_passes.push((task, ts));
                     }
                 }
             }
             handoffs.push(handoff);
         }
     }
+
+    // Only a verification that still covers the work counts: a correction completed after it
+    // started makes its pass stale, so the requirement goes back to verifying.
+    let own_work: Vec<&TeamTask> = impl_tasks
+        .iter()
+        .copied()
+        .filter(|task| is_work_task(task, leader_slots, verifier_slots))
+        .collect();
+    let is_current = |verification: &TeamTask| verification_is_current(verification, &own_work, related_work);
+    if verifier_passes
+        .iter()
+        .any(|(verification, ts)| *ts >= latest_bad_at && is_current(verification))
+    {
+        latest_bad = false;
+    }
+    let has_current_verification = verifier_tasks.iter().any(|verification| {
+        verification.status == TaskStatus::Completed
+            && is_current(verification)
+            && TeamTaskOrchestrationMeta::from_metadata(verification.metadata.as_ref())
+                .handoff_status()
+                .is_none_or(|status| status == TeamHandoffStatus::Passed)
+    });
 
     let max_owner_extra = owner_impl_counts
         .values()
@@ -491,8 +621,7 @@ fn build_requirement_item(
     {
         TeamRequirementStage::Verifying
     } else if tasks.iter().all(|t| t.status == TaskStatus::Completed) {
-        let has_completed_verifier = verifier_tasks.iter().any(|t| t.status == TaskStatus::Completed);
-        if has_verifier && !impl_tasks.is_empty() && !has_completed_verifier && !verifier_passed {
+        if has_verifier && !impl_tasks.is_empty() && !has_current_verification {
             TeamRequirementStage::Verifying
         } else {
             TeamRequirementStage::Done
@@ -551,11 +680,20 @@ pub fn requirement_items_by_key(tasks: &[TeamTask], agents: &[TeamAgent]) -> BTr
         .map(|a| a.slot_id.as_str())
         .collect();
     let has_verifier = !verifier_slots.is_empty();
+    let related = related_work_by_key(&by_req, &leader_slots, &verifier_slots);
     by_req
-        .into_iter()
+        .iter()
         .map(|(key, req_tasks)| {
-            let item = build_requirement_item("", &key, &req_tasks, &leader_slots, &verifier_slots, has_verifier);
-            (key, item)
+            let item = build_requirement_item(
+                "",
+                key,
+                req_tasks,
+                &leader_slots,
+                &verifier_slots,
+                has_verifier,
+                related.get(key).map_or(&[][..], Vec::as_slice),
+            );
+            (key.clone(), item)
         })
         .collect()
 }
@@ -798,8 +936,15 @@ mod tests {
         let verifiers = BTreeSet::from(["verifier"]);
 
         let impl_done = sample_task("t1", "[R1] Impl alarm", Some("alarm"), TaskStatus::Completed, None);
-        let req_verifying =
-            build_requirement_item("b1", "R1", std::slice::from_ref(&impl_done), &leader, &verifiers, true);
+        let req_verifying = build_requirement_item(
+            "b1",
+            "R1",
+            std::slice::from_ref(&impl_done),
+            &leader,
+            &verifiers,
+            true,
+            &[],
+        );
         assert_eq!(req_verifying.stage, TeamRequirementStage::Verifying);
 
         let verify_done = sample_task(
@@ -818,7 +963,7 @@ mod tests {
                 }
             })),
         );
-        let req_done = build_requirement_item("b1", "R1", &[impl_done, verify_done], &leader, &verifiers, true);
+        let req_done = build_requirement_item("b1", "R1", &[impl_done, verify_done], &leader, &verifiers, true, &[]);
         assert_eq!(req_done.stage, TeamRequirementStage::Done);
     }
 
@@ -843,9 +988,223 @@ mod tests {
                 }
             })),
         );
-        let item = build_requirement_item("b1", "R2", &[t1, t2], &leader, &verifiers, true);
+        let item = build_requirement_item("b1", "R2", &[t1, t2], &leader, &verifiers, true, &[]);
         assert_eq!(item.stage, TeamRequirementStage::Blocked);
         assert_eq!(item.rework_cycles, 1);
+    }
+
+    /// A task with explicit times; `meta` adds fields such as `completed_at`, `ready_at` or a handoff.
+    fn timed_task(id: &str, subject: &str, owner: &str, created_at: i64, meta: Value) -> TeamTask {
+        let mut task = sample_task(id, subject, Some(owner), TaskStatus::Completed, Some(meta));
+        task.created_at = created_at;
+        task.updated_at = created_at;
+        task
+    }
+
+    fn passed_at(task_id: &str, at: i64) -> Value {
+        serde_json::json!({ "task_id": task_id, "status": "passed", "summary": "ok", "submitted_at": at })
+    }
+
+    #[test]
+    fn a_pass_from_before_a_correction_no_longer_counts() {
+        let leader = BTreeSet::from(["lead"]);
+        let verifiers = BTreeSet::from(["verifier"]);
+        let change = timed_task(
+            "i1",
+            "[R1] Change the threshold",
+            "alarm",
+            100,
+            serde_json::json!({ "completed_at": 150 }),
+        );
+        let check = timed_task(
+            "v1",
+            "[R1] Check the threshold",
+            "verifier",
+            200,
+            serde_json::json!({ "completed_at": 250, "handoff": passed_at("v1", 250) }),
+        );
+        let first = build_requirement_item(
+            "b1",
+            "R1",
+            &[change.clone(), check.clone()],
+            &leader,
+            &verifiers,
+            true,
+            &[],
+        );
+        assert_eq!(first.stage, TeamRequirementStage::Done);
+
+        // The user sends it back; the correction is done, but nobody checked it yet.
+        let correction = timed_task(
+            "i2",
+            "[R1] Correct the threshold",
+            "alarm",
+            300,
+            serde_json::json!({ "completed_at": 350 }),
+        );
+        let tasks = vec![change, check, correction];
+        let corrected = build_requirement_item("b1", "R1", &tasks, &leader, &verifiers, true, &[]);
+        assert_eq!(
+            corrected.stage,
+            TeamRequirementStage::Verifying,
+            "the old pass is stale"
+        );
+
+        let recheck = timed_task(
+            "v2",
+            "[R1] Check the correction",
+            "verifier",
+            400,
+            serde_json::json!({ "completed_at": 450, "handoff": passed_at("v2", 450) }),
+        );
+        let mut rechecked_tasks = tasks.clone();
+        rechecked_tasks.push(recheck);
+        let rechecked = build_requirement_item("b1", "R1", &rechecked_tasks, &leader, &verifiers, true, &[]);
+        assert_eq!(rechecked.stage, TeamRequirementStage::Done);
+
+        // A check reported only by message (no handoff) is stale the same way.
+        let mut message_only = tasks.clone();
+        message_only[1].metadata = Some(serde_json::json!({ "completed_at": 250 }));
+        let item = build_requirement_item("b1", "R1", &message_only, &leader, &verifiers, true, &[]);
+        assert_eq!(item.stage, TeamRequirementStage::Verifying);
+    }
+
+    #[test]
+    fn a_check_waiting_on_the_change_counts_from_when_it_became_ready() {
+        let leader = BTreeSet::from(["lead"]);
+        let verifiers = BTreeSet::from(["verifier"]);
+        // Created first, blocked by the change, ready when the change completed.
+        let check = timed_task(
+            "v1",
+            "[R1] Check",
+            "verifier",
+            50,
+            serde_json::json!({ "ready_at": 150, "completed_at": 200, "handoff": passed_at("v1", 200) }),
+        );
+        let change = timed_task(
+            "i1",
+            "[R1] Change",
+            "alarm",
+            100,
+            serde_json::json!({ "completed_at": 150 }),
+        );
+        let item = build_requirement_item(
+            "b1",
+            "R1",
+            &[check.clone(), change.clone()],
+            &leader,
+            &verifiers,
+            true,
+            &[],
+        );
+        assert_eq!(item.stage, TeamRequirementStage::Done);
+
+        // The change was completed again after the check began: the check did not see it.
+        let mut again = change;
+        again.metadata = Some(serde_json::json!({ "completed_at": 180 }));
+        let item = build_requirement_item("b1", "R1", &[check, again], &leader, &verifiers, true, &[]);
+        assert_eq!(item.stage, TeamRequirementStage::Verifying);
+    }
+
+    #[test]
+    fn tasks_from_before_completion_times_compare_creation() {
+        let leader = BTreeSet::from(["lead"]);
+        let verifiers = BTreeSet::from(["verifier"]);
+        let change = timed_task("i1", "[R1] Change", "alarm", 100, serde_json::json!({}));
+        let check = timed_task("v1", "[R1] Check", "verifier", 200, serde_json::json!({}));
+        let item = build_requirement_item(
+            "b1",
+            "R1",
+            &[change.clone(), check.clone()],
+            &leader,
+            &verifiers,
+            true,
+            &[],
+        );
+        assert_eq!(item.stage, TeamRequirementStage::Done);
+
+        let later = timed_task("i2", "[R1] Correction", "alarm", 300, serde_json::json!({}));
+        let item = build_requirement_item("b1", "R1", &[change, check, later], &leader, &verifiers, true, &[]);
+        assert_eq!(item.stage, TeamRequirementStage::Verifying);
+    }
+
+    #[test]
+    fn the_leads_own_bookkeeping_does_not_make_a_check_stale() {
+        let leader = BTreeSet::from(["lead"]);
+        let verifiers = BTreeSet::from(["verifier"]);
+        let change = timed_task(
+            "i1",
+            "[R1] Change",
+            "alarm",
+            100,
+            serde_json::json!({ "completed_at": 150 }),
+        );
+        let check = timed_task(
+            "v1",
+            "[R1] Check",
+            "verifier",
+            200,
+            serde_json::json!({ "completed_at": 250, "handoff": passed_at("v1", 250) }),
+        );
+        let note = timed_task(
+            "l1",
+            "[R1] Write up the result",
+            "lead",
+            300,
+            serde_json::json!({ "completed_at": 350 }),
+        );
+        let item = build_requirement_item("b1", "R1", &[change, check, note], &leader, &verifiers, true, &[]);
+        assert_eq!(item.stage, TeamRequirementStage::Done);
+    }
+
+    #[test]
+    fn a_correction_on_a_requirement_sharing_the_change_makes_the_check_stale() {
+        let agents = vec![
+            member("lead", None, TeammateRole::Lead),
+            member("alarm", None, TeammateRole::Teammate),
+            member("display", None, TeammateRole::Teammate),
+            member("verifier", None, TeammateRole::Teammate),
+        ];
+        // R1 and R2 were done together; R1 also needed the display change, done before R2's check.
+        let shared = timed_task(
+            "i1",
+            "[R1][R2] Shared table",
+            "alarm",
+            100,
+            serde_json::json!({ "completed_at": 150 }),
+        );
+        let r1_display = timed_task(
+            "i2",
+            "[R1] Display",
+            "display",
+            120,
+            serde_json::json!({ "completed_at": 400 }),
+        );
+        let r2_check = timed_task(
+            "v2",
+            "[R2] Check",
+            "verifier",
+            200,
+            serde_json::json!({ "completed_at": 250, "handoff": passed_at("v2", 250) }),
+        );
+        let mut tasks = vec![shared, r1_display, r2_check];
+        let items = requirement_items_by_key(&tasks, &agents);
+        assert_eq!(
+            items["R2"].stage,
+            TeamRequirementStage::Done,
+            "R1's planned work, created before R2's check began, does not reopen R2"
+        );
+
+        // R1 is corrected after R2 passed: the correction may change the shared table.
+        tasks.push(timed_task(
+            "i3",
+            "[R1] Correct the table",
+            "alarm",
+            500,
+            serde_json::json!({ "completed_at": 550 }),
+        ));
+        let items = requirement_items_by_key(&tasks, &agents);
+        assert_eq!(items["R2"].stage, TeamRequirementStage::Verifying);
     }
 
     #[test]
@@ -861,7 +1220,15 @@ mod tests {
         );
         assert!(TeamTaskOrchestrationMeta::from_metadata(evaluation.metadata.as_ref()).is_evaluation());
 
-        let planned = build_requirement_item("b1", "R3", std::slice::from_ref(&evaluation), &leader, &verifiers, true);
+        let planned = build_requirement_item(
+            "b1",
+            "R3",
+            std::slice::from_ref(&evaluation),
+            &leader,
+            &verifiers,
+            true,
+            &[],
+        );
         assert_eq!(planned.stage, TeamRequirementStage::Planning);
         assert_eq!(planned.rework_cycles, 0);
         assert_eq!(planned.title, "Evaluate the alarm change");
@@ -874,7 +1241,7 @@ mod tests {
             TaskStatus::InProgress,
             None,
         );
-        let implementing = build_requirement_item("b1", "R3", &[evaluation, change], &leader, &verifiers, true);
+        let implementing = build_requirement_item("b1", "R3", &[evaluation, change], &leader, &verifiers, true, &[]);
         assert_eq!(implementing.stage, TeamRequirementStage::Implementing);
         assert_eq!(implementing.rework_cycles, 0);
         assert_eq!(
@@ -918,7 +1285,7 @@ mod tests {
         );
         correction.created_at = 700;
         let tasks = vec![first, check, correction];
-        let mut item = build_requirement_item("b1", "R1", &tasks, &BTreeSet::from(["lead"]), &verifiers, true);
+        let mut item = build_requirement_item("b1", "R1", &tasks, &BTreeSet::from(["lead"]), &verifiers, true, &[]);
         assert_eq!(item.title, "实现欠压告警默认阈值1870 dV");
         assert_eq!(
             title_after_send_back(&item, &tasks, &verifiers),
@@ -947,7 +1314,7 @@ mod tests {
     fn a_requirement_only_asked_about_is_planning_and_named_after_the_question() {
         let leader = BTreeSet::from(["lead"]);
         let verifiers = BTreeSet::new();
-        let mut item = build_requirement_item("b1", "R6", &[], &leader, &verifiers, false);
+        let mut item = build_requirement_item("b1", "R6", &[], &leader, &verifiers, false, &[]);
         assert_eq!(item.stage, TeamRequirementStage::Planning, "no task is not done");
 
         let row = TeamRequirementConfirmationRow {

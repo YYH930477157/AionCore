@@ -5,7 +5,10 @@ use crate::error::DbError;
 use crate::models::{
     MailboxMessageRow, TeamBatchRow, TeamRequirementConfirmationRow, TeamRequirementRow, TeamRow, TeamTaskRow,
 };
-use crate::repository::team::{ActivityCursor, ITeamRepository, PageDirection, UpdateTaskParams, UpdateTeamParams};
+use crate::repository::team::{
+    ActivityCursor, HandoffDependents, ITeamRepository, PageDirection, TaskHandoffParams, UpdateTaskParams,
+    UpdateTeamParams,
+};
 
 /// SQLite-backed implementation of [`ITeamRepository`].
 #[derive(Clone, Debug)]
@@ -836,11 +839,15 @@ impl ITeamRepository for SqliteTeamRepository {
         &self,
         user_id: &str,
         team_id: &str,
-        task_id: &str,
-        status: &str,
-        metadata_json: &str,
-        handoff_message: Option<&MailboxMessageRow>,
+        params: TaskHandoffParams<'_>,
     ) -> Result<Vec<String>, DbError> {
+        let TaskHandoffParams {
+            task_id,
+            status,
+            metadata_json,
+            dependents,
+            handoff_message,
+        } = params;
         let mut conn = self.pool.acquire().await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
 
@@ -872,41 +879,48 @@ impl ITeamRepository for SqliteTeamRepository {
             .execute(&mut *conn)
             .await?;
 
-            let mut unblocked = Vec::new();
-            if status == "completed" {
-                let blocks: Vec<String> = serde_json::from_str(&existing.blocks).unwrap_or_default();
-                for downstream_id in blocks {
-                    let Some(downstream) = sqlx::query_as::<_, TeamTaskRow>(
-                        "SELECT * FROM team_tasks \
-                         WHERE team_id = ? AND id = ? \
-                           AND EXISTS (SELECT 1 FROM teams t WHERE t.id = team_tasks.team_id AND t.user_id = ?)",
-                    )
-                    .bind(team_id)
-                    .bind(&downstream_id)
-                    .bind(user_id)
-                    .fetch_optional(&mut *conn)
-                    .await?
-                    else {
-                        continue;
-                    };
-                    let mut blocked_by: Vec<String> = serde_json::from_str(&downstream.blocked_by).unwrap_or_default();
-                    let before = blocked_by.len();
-                    blocked_by.retain(|dep| dep != task_id);
-                    if blocked_by.len() != before {
-                        let new_blocked_by = serde_json::to_string(&blocked_by).unwrap_or_else(|_| "[]".to_owned());
-                        sqlx::query(
-                            "UPDATE team_tasks SET blocked_by = ?, updated_at = ? \
-                             WHERE team_id = ? AND id = ?",
-                        )
-                        .bind(&new_blocked_by)
-                        .bind(ts)
-                        .bind(team_id)
-                        .bind(&downstream_id)
-                        .execute(&mut *conn)
-                        .await?;
-                        unblocked.push(downstream_id);
+            let mut changed = Vec::new();
+            let blocks: Vec<String> = if dependents == HandoffDependents::Hold {
+                Vec::new()
+            } else {
+                serde_json::from_str(&existing.blocks).unwrap_or_default()
+            };
+            for downstream_id in blocks {
+                let Some(downstream) = sqlx::query_as::<_, TeamTaskRow>(
+                    "SELECT * FROM team_tasks \
+                     WHERE team_id = ? AND id = ? \
+                       AND EXISTS (SELECT 1 FROM teams t WHERE t.id = team_tasks.team_id AND t.user_id = ?)",
+                )
+                .bind(team_id)
+                .bind(&downstream_id)
+                .bind(user_id)
+                .fetch_optional(&mut *conn)
+                .await?
+                else {
+                    continue;
+                };
+                let mut blocked_by: Vec<String> = serde_json::from_str(&downstream.blocked_by).unwrap_or_default();
+                let waits = blocked_by.iter().any(|dep| dep == task_id);
+                match dependents {
+                    HandoffDependents::Release if waits => blocked_by.retain(|dep| dep != task_id),
+                    // A task already started keeps going; the lead hears of it from the report.
+                    HandoffDependents::Reblock if !waits && downstream.status == "pending" => {
+                        blocked_by.push(task_id.to_owned());
                     }
+                    _ => continue,
                 }
+                let new_blocked_by = serde_json::to_string(&blocked_by).unwrap_or_else(|_| "[]".to_owned());
+                sqlx::query(
+                    "UPDATE team_tasks SET blocked_by = ?, updated_at = ? \
+                     WHERE team_id = ? AND id = ?",
+                )
+                .bind(&new_blocked_by)
+                .bind(ts)
+                .bind(team_id)
+                .bind(&downstream_id)
+                .execute(&mut *conn)
+                .await?;
+                changed.push(downstream_id);
             }
 
             if let Some(msg) = handoff_message {
@@ -928,14 +942,14 @@ impl ITeamRepository for SqliteTeamRepository {
                 .await?;
             }
 
-            Ok(unblocked)
+            Ok(changed)
         }
         .await;
 
         match result {
-            Ok(unblocked) => {
+            Ok(changed) => {
                 sqlx::query("COMMIT").execute(&mut *conn).await?;
-                Ok(unblocked)
+                Ok(changed)
             }
             Err(err) => {
                 let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
