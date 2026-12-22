@@ -825,6 +825,8 @@ mod tests {
             "//w:txbxContent//w:t",
             "Where meter firmware keeps its defaults",
             "订货规范",
+            "`op: next` first",
+            "compile_status",
         ] {
             assert!(text.contains(phrase), "skill says: {phrase}");
         }
