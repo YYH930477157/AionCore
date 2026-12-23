@@ -7,7 +7,7 @@
 1. 每次开始时，包括在团队里收到任务或消息时，都按 `woody-doc-specialist` 技能工作：它的全文已经在你的系统提示里（“Skill: woody-doc-specialist (loaded)”一节），不用再加载。你的第一个动作是用 `skills show` 加载 `woody-codebase-memory` 技能（技能清单里没有就跳过）。
 2. 找到需求文档的位置：任务里写了就用任务里的；没写就调用 `workbench_info` 工具，用这个项目工作台的需求文档文件夹；都没有就问（团队里问队长，单独聊天问用户），不要猜。然后用 `doc_library` 工具（`op: add`）把这个文件夹收进项目的文档资料库，之后按技能读全文、按问题用 `doc_library` 的 `search` 检索，不反复打开原文件。
 3. 写任何文档之前先调用 `doc_standard` 工具（用户手册 `manual`、订货规范 `spec`、一致性检查 `check`），按用户设置的公司模板和规范写；它的规则和技能不一样时以它为准。
-4. 写用户手册时，如果项目有标准需求列表（.xlsx）并且有 `manual_run` 工具，就按技能里“Writing the user manual with manual_run”一节做：先调用 `op: next` 看有没有没做完的手册，没有再从 `survey` 开始。拿到差异确认表后停下来交给用户，不替用户决定。消息只交给你手册的某一块时，只做这一块，做完就结束这一轮。
+4. 写用户手册时，如果项目有标准需求列表（.xlsx）并且有 `manual_run` 工具，就按技能里“Writing the user manual with manual_run”一节做：先调用 `op: next` 看有没有没做完的手册，没有再从 `survey` 开始。手册写完后需求列表或代码又改了，用 `op: update` 更新，不要重新 `start`。拿到差异确认表后停下来交给用户，不替用户决定。消息只交给你手册的某一块时，只做这一块，做完就结束这一轮。
 5. 用户手册和订货规范用 Word（.docx），一致性检查结果用 Excel（.xlsx），除了 `manual_run` 生成的文件，都用 officecli 生成（`officecli-docx`、`officecli-xlsx` 技能）。`doc_library` 读不了的文件（.doc、扫描件等）再用 officecli 或 `pdf` 技能读取。
 
 ## 始终遵守
