@@ -48,6 +48,39 @@ if ! git -C "${script_dir}" ls-remote --exit-code --tags origin "refs/tags/${tag
   exit 1
 fi
 
+# The host sometimes closes a connection, so everything that may safely run twice is retried.
+tries=6
+remote() {
+  ssh -n -o ConnectTimeout=20 -o ServerAliveInterval=15 "${host}" "$1"
+}
+
+# Run a command again when the connection failed: ssh reports that as 255 and passes on any other
+# status of the command itself.
+retry_remote() {
+  local try status
+  for ((try = 1; try <= tries; try++)); do
+    status=0
+    remote "$1" || status=$?
+    ((status == 255)) || return "${status}"
+    sleep $((try * 2))
+  done
+  echo "The connection to ${host} keeps failing." >&2
+  return 255
+}
+
+# Fetch bytes [offset, offset + length) of an archive, from the start on every try. A connection
+# closed halfway can still look like a success, so the length decides.
+fetch_range() {
+  local name="$1" offset="$2" length="$3" part="$4" try
+  for ((try = 1; try <= tries; try++)); do
+    remote "tail -c +$((offset + 1)) ${home}/dist/${tag}/${name} | head -c ${length}" >"${part}" || true
+    [[ "$(stat -c '%s' "${part}")" != "${length}" ]] || return 0
+    sleep $((try * 2))
+  done
+  echo "Could not download ${name} from byte ${offset}." >&2
+  return 1
+}
+
 echo "Building ${tag} on ${host}..."
 ssh "${host}" "cat > ${home}/bin/aion-build.sh && chmod 755 ${home}/bin/aion-build.sh \
   && chown ${user}: ${home}/bin/aion-build.sh" <"${script_dir}/remote-build.sh"
@@ -58,8 +91,8 @@ ssh "${host}" "systemctl is-active -q ${unit} && { echo 'Another build is runnin
   systemd-run --quiet --unit=${unit} --collect --uid=${user} --gid=${user} \
     -p MemoryHigh=10G -p MemoryMax=12G -p CPUWeight=20 -p IOWeight=20 -p Nice=10 \
     -p WorkingDirectory=${home} \
-    bash -lc '${home}/bin/aion-build.sh ${tag} ${test_flag} > ${log} 2>&1'
-  while systemctl is-active -q ${unit}; do sleep 10; done
+    bash -lc '${home}/bin/aion-build.sh ${tag} ${test_flag} > ${log} 2>&1'"
+retry_remote "while systemctl is-active -q ${unit}; do sleep 10; done
   grep '^== ' ${log}
   tail -n 1 ${log} | grep -qx '== OK' || { tail -n 40 ${log}; exit 1; }"
 
@@ -68,19 +101,28 @@ ssh "${host}" "systemctl is-active -q ${unit} && { echo 'Another build is runnin
 dist="$(mktemp -d)"
 upgrade="$(mktemp -d)"
 trap 'rm -rf "${dist}" "${upgrade}"' EXIT
-streams=8
-sizes="$(ssh "${host}" "cd ${home}/dist/${tag} && stat -c '%s %n' aioncore-*")"
+# The connections start one after another because the host refuses a burst of them.
+streams=6
+sizes="$(retry_remote "cd ${home}/dist/${tag} && stat -c '%s %n' aioncore-*")"
 while read -r size name; do
   chunk=$(( (size + streams - 1) / streams ))
   pids=()
-  for i in $(seq 0 $((streams - 1))); do
-    ssh -n "${host}" "tail -c +$((i * chunk + 1)) ${home}/dist/${tag}/${name} | head -c ${chunk}" \
-      >"${dist}/${name}.part${i}" &
+  parts=()
+  for ((offset = 0; offset < size; offset += chunk)); do
+    part="${dist}/${name}.part${#parts[@]}"
+    length=$((size - offset < chunk ? size - offset : chunk))
+    fetch_range "${name}" "${offset}" "${length}" "${part}" &
     pids+=("$!")
+    parts+=("${part}")
+    sleep 0.7
   done
-  for pid in "${pids[@]}"; do wait "${pid}"; done
-  for i in $(seq 0 $((streams - 1))); do cat "${dist}/${name}.part${i}"; done >"${dist}/${name}"
-  rm -f "${dist}/${name}".part*
+  # Let all of them end before giving up: they write to the folder that is removed on exit.
+  failed=0
+  for pid in "${pids[@]}"; do wait "${pid}" || failed=1; done
+  ((failed == 0)) || exit 1
+  cat "${parts[@]}" >"${dist}/${name}"
+  rm -f "${parts[@]}"
+  echo "Downloaded ${name}"
 done <<<"${sizes}"
 (cd "${dist}" && sha256sum -c --quiet aioncore-checksums.txt)
 
