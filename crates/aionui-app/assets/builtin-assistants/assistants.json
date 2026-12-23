@@ -957,18 +957,21 @@
       "prompts": [
         "Learn this project's meter business and write the business overview",
         "We need a new neutral current fault event. What has to change?",
-        "What happens in the meter on the billing date, and where is each step in the code?"
+        "What happens in the meter on the billing date, and where is each step in the code?",
+        "Assess this requirement: ___. List the business functions, modules and experts it touches"
       ],
       "prompts_i18n": {
         "en-US": [
           "Learn this project's meter business and write the business overview",
           "We need a new neutral current fault event. What has to change?",
-          "What happens in the meter on the billing date, and where is each step in the code?"
+          "What happens in the meter on the billing date, and where is each step in the code?",
+          "Assess this requirement: ___. List the business functions, modules and experts it touches"
         ],
         "zh-CN": [
           "熟悉这个项目的电表业务，写出业务概览",
           "要新增一个零线电流异常事件，需要改哪些地方？",
-          "结算日到了表里会发生什么？代码里分别在哪？"
+          "结算日到了表里会发生什么？代码里分别在哪？",
+          "评估这个需求：___。列出涉及的业务功能、模块和专家"
         ]
       }
     },
@@ -1089,18 +1092,21 @@
       "prompts": [
         "Learn the display module of this project and complete its feature card",
         "Where is the scroll list stored, and how many items can it hold?",
-        "What turns the alarm icon on?"
+        "What turns the alarm icon on?",
+        "Assess this display requirement: ___. List the display items, formats and icons to change, plan first"
       ],
       "prompts_i18n": {
         "en-US": [
           "Learn the display module of this project and complete its feature card",
           "Where is the scroll list stored, and how many items can it hold?",
-          "What turns the alarm icon on?"
+          "What turns the alarm icon on?",
+          "Assess this display requirement: ___. List the display items, formats and icons to change, plan first"
         ],
         "zh-CN": [
           "熟悉这个项目的显示模块，补全功能卡片",
           "轮显列表存在哪里？最多能放多少项？",
-          "告警图标是根据什么点亮的？"
+          "告警图标是根据什么点亮的？",
+          "评估这个显示需求：___。列出要改的显示项、格式和图标，先给方案"
         ]
       }
     },
@@ -1131,18 +1137,21 @@
       "prompts": [
         "Learn the status word module of this project and complete its feature card",
         "What does each status bit mean, and how is it cleared?",
-        "Which modules read the status word?"
+        "Which modules read the status word?",
+        "We need a new status bit: ___. Find a free bit and list every place that has to change"
       ],
       "prompts_i18n": {
         "en-US": [
           "Learn the status word module of this project and complete its feature card",
           "What does each status bit mean, and how is it cleared?",
-          "Which modules read the status word?"
+          "Which modules read the status word?",
+          "We need a new status bit: ___. Find a free bit and list every place that has to change"
         ],
         "zh-CN": [
           "熟悉这个项目的状态字模块，补全功能卡片",
           "状态字每一位的含义和清除方式是什么？",
-          "哪些模块会读取状态字？"
+          "哪些模块会读取状态字？",
+          "要新增一个状态位：___。查哪些位还空着，列出所有要改的地方"
         ]
       }
     },
@@ -1218,18 +1227,21 @@
       "prompts": [
         "Learn the clock module of this project and complete its feature card",
         "After a time setting over the protocol, which modules are affected?",
-        "How does daylight saving switch, and where are its parameters stored?"
+        "How does daylight saving switch, and where are its parameters stored?",
+        "The meter time is wrong when ___. Trace the time from the RTC to the protocol and find the cause"
       ],
       "prompts_i18n": {
         "en-US": [
           "Learn the clock module of this project and complete its feature card",
           "After a time setting over the protocol, which modules are affected?",
-          "How does daylight saving switch, and where are its parameters stored?"
+          "How does daylight saving switch, and where are its parameters stored?",
+          "The meter time is wrong when ___. Trace the time from the RTC to the protocol and find the cause"
         ],
         "zh-CN": [
           "熟悉这个项目的时钟模块，补全功能卡片",
           "通过协议校时以后，哪些模块会受影响？",
-          "夏令时是怎么切换的？参数存在哪里？"
+          "夏令时是怎么切换的？参数存在哪里？",
+          "时间在这种情况下不对：___。从 RTC 查到协议读数，找出原因"
         ]
       }
     },
@@ -1263,18 +1275,21 @@
       "prompts": [
         "Check the changes in this project against the requirement I describe, with evidence",
         "Open our test system in the in-app browser and check that the new page shows the right values",
-        "Build the project, run the tests and tell me what failed"
+        "Build the project, run the tests and tell me what failed",
+        "Check whether this problem is really fixed: ___. Show what you ran and what you saw"
       ],
       "prompts_i18n": {
         "en-US": [
           "Check the changes in this project against the requirement I describe, with evidence",
           "Open our test system in the in-app browser and check that the new page shows the right values",
-          "Build the project, run the tests and tell me what failed"
+          "Build the project, run the tests and tell me what failed",
+          "Check whether this problem is really fixed: ___. Show what you ran and what you saw"
         ],
         "zh-CN": [
           "对照我描述的需求，检查这个项目里的改动，并给出证据",
           "在内置浏览器里打开测试系统，核对新页面显示的数值对不对",
-          "编译项目、运行测试，告诉我哪些没通过"
+          "编译项目、运行测试，告诉我哪些没通过",
+          "核实这个问题是不是真的修好了：___。写明你运行了什么、看到了什么"
         ]
       }
     },
@@ -1307,19 +1322,22 @@
       "rule_file": "rules/woody-doc-specialist.{locale}.md",
       "prompts": [
         "Write the user manual for this project from the code and the requirement documents",
-        "Check the requirement documents against the code and list every difference",
-        "Update the user manual for the changes since the last version"
+        "Update the user manual for the changes since the last version",
+        "Write the order specification for this project with the company template",
+        "Check the requirement documents against the code and list every difference"
       ],
       "prompts_i18n": {
         "en-US": [
           "Write the user manual for this project from the code and the requirement documents",
-          "Check the requirement documents against the code and list every difference",
-          "Update the user manual for the changes since the last version"
+          "Update the user manual for the changes since the last version",
+          "Write the order specification for this project with the company template",
+          "Check the requirement documents against the code and list every difference"
         ],
         "zh-CN": [
           "根据代码和需求文档，编写这个项目的用户手册",
-          "对照代码检查需求文档，列出所有不一致的地方",
-          "按上一版以来的改动更新用户手册"
+          "按上一版以来的改动更新用户手册",
+          "按公司模板编写这个项目的订货规范",
+          "对照代码检查需求文档，列出所有不一致的地方"
         ]
       }
     }

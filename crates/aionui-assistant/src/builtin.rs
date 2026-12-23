@@ -405,6 +405,27 @@ mod tests {
     }
 
     #[test]
+    fn every_woody_expert_has_four_example_prompts_of_its_own() {
+        let reg = BuiltinAssistantRegistry::load_embedded();
+        let experts: Vec<_> = reg.all().filter(|a| a.id.starts_with("woody-")).collect();
+        assert_eq!(
+            experts.len(),
+            9,
+            "the lead, six module experts, the verifier and the doc expert"
+        );
+        for locale in ["en-US", "zh-CN"] {
+            let mut seen = std::collections::HashSet::new();
+            for expert in &experts {
+                let prompts = &expert.prompts_i18n[locale];
+                assert_eq!(prompts.len(), 4, "{} has four {locale} prompts", expert.id);
+                for prompt in prompts {
+                    assert!(seen.insert(prompt), "{} shares a prompt: {prompt}", expert.id);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn alarm_expert_owns_event_logs_and_tamper_unless_experts_json_says_otherwise() {
         let reg = BuiltinAssistantRegistry::load_embedded();
         for (locale, words) in [
