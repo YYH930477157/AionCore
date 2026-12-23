@@ -313,9 +313,9 @@ pub(crate) async fn run_server(
         }
     });
 
-    // Kick off the idle-ACP-agent reaper. `start_idle_scanner` returns
+    // Kick off the idle-agent reaper. `start_idle_scanner` returns
     // immediately with a `JoinHandle`; the scanner task polls on the scan
-    // interval and kills ACP agents idle beyond their timeout — solo
+    // interval and kills agents idle beyond their timeout — solo
     // (single-chat) agents at the solo threshold, team sessions cleaned as a
     // whole at the team threshold. Thresholds and scan interval default to
     // 10 min / 30 min / 60 s and are overridable via AIONUI_IDLE_TIMEOUT_SECS,

@@ -566,3 +566,76 @@ fn context_window_keeps_absolute_buffers_for_a_larger_model() {
     assert_eq!(compact.autocompact_buffer, defaults.autocompact_buffer);
     assert_eq!(compact.emergency_buffer, defaults.emergency_buffer);
 }
+
+/// An agent with a session folder of its own, so that its history can be saved.
+async fn saving_agent(dir: &std::path::Path, mut config: AionrsResolvedConfig) -> AionrsAgentManager {
+    config.session_directory = dir.to_path_buf();
+    AionrsAgentManager::new("conv-saving".into(), "/project".into(), config, None)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_new_agent_saves_its_history_and_may_be_closed_when_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = saving_agent(dir.path(), make_test_config()).await;
+
+    assert_eq!(
+        agent.engine.lock().await.current_session_id().as_deref(),
+        Some("conv-saving")
+    );
+    assert!(dir.path().join("conv-saving").join("state.json").exists());
+    assert!(!agent.holds_unsaved_state());
+}
+
+#[tokio::test]
+async fn an_agent_that_cannot_save_its_history_stays_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocked = dir.path().join("a-file");
+    fs::write(&blocked, "").unwrap();
+    let agent = saving_agent(&blocked, make_test_config()).await;
+
+    assert!(agent.holds_unsaved_state());
+}
+
+#[tokio::test]
+async fn a_mode_chosen_in_the_chat_keeps_the_agent_open_until_it_is_chosen_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = make_test_config();
+    config.session_mode = Some("yolo".into());
+    let agent = saving_agent(dir.path(), config).await;
+
+    // A scheduled job confirms the mode it was built with: nothing changed.
+    agent.set_mode("yolo").await.unwrap();
+    assert!(!agent.holds_unsaved_state());
+
+    agent.set_mode("default").await.unwrap();
+    assert!(agent.holds_unsaved_state());
+
+    agent.set_mode("yolo").await.unwrap();
+    assert!(!agent.holds_unsaved_state());
+}
+
+#[tokio::test]
+async fn an_effort_chosen_in_the_chat_keeps_the_agent_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = saving_agent(dir.path(), make_effort_test_config()).await;
+    assert!(!agent.holds_unsaved_state());
+
+    agent.set_config_option("reasoning_effort", "high").await.unwrap();
+
+    assert!(agent.holds_unsaved_state());
+}
+
+#[tokio::test]
+async fn always_allow_keeps_the_agent_open_and_allow_once_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = saving_agent(dir.path(), make_test_config()).await;
+    let allow = serde_json::json!({ "value": "proceed_once" });
+
+    agent.confirm("msg", "call-1", allow.clone(), false).unwrap();
+    assert!(!agent.holds_unsaved_state());
+
+    agent.confirm("msg", "call-2", allow, true).unwrap();
+    assert!(agent.holds_unsaved_state());
+}

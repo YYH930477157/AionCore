@@ -22,6 +22,7 @@ use crate::agent_task::AgentInstance;
 use crate::error::AgentError;
 use crate::factory::AgentFactoryDeps;
 use crate::factory::context::FactoryContext;
+use crate::manager::aionrs::session_store::{fork_session, saved_sessions, session_directory};
 use crate::manager::aionrs::{AionrsAgentManager, sanitize_session_messages};
 use crate::runtime_status::conversation_runtime_reporter;
 use crate::session_context::AionrsSessionBuildContext;
@@ -218,7 +219,7 @@ pub(super) async fn build(
         None
     };
 
-    let session_directory = deps.data_dir.join("aionrs-sessions");
+    let session_directory = session_directory(&deps.data_dir);
 
     let resume_session = resolve_build_session(
         &session_directory,
@@ -316,7 +317,7 @@ fn resolve_build_session(
     conversation_id: &str,
     fork: Option<&ForkSpec>,
 ) -> Result<Option<Session>, AgentError> {
-    let session_mgr = SessionManager::new(session_directory.to_path_buf(), 100);
+    let session_mgr = saved_sessions(session_directory);
     if let Ok(mut session) = session_mgr.load(conversation_id) {
         let dropped = sanitize_session_messages(&mut session.messages);
         info!(
@@ -348,7 +349,7 @@ fn resolve_build_session(
     // by the parent conversation id — `ForkSpec.parent_session_id`) into this
     // conversation's session id, cut at `fork.last_turn_id` when the fork was
     // taken mid-history (None = fork at HEAD). The fork is persisted by
-    // `fork_from`, so later opens take the resume path above.
+    // `fork_session`, so later opens take the resume path above.
     //
     // Materialization failure is a hard error, never a silent fresh session:
     // the visible history was already copied by the fork API, and an agent
@@ -375,18 +376,16 @@ fn resolve_build_session(
             Some(anchor) => ForkBoundary::AtTurn(anchor),
             None => ForkBoundary::Head,
         };
-        let mut session = session_mgr
-            .fork_from(&parent, Some(conversation_id), boundary)
-            .map_err(|error| {
-                warn!(
-                    conversation_id = %conversation_id,
-                    parent_session_id = %fork.parent_session_id,
-                    last_turn_id = fork.last_turn_id.as_deref().unwrap_or("HEAD"),
-                    error = %error,
-                    "Failed to materialize aionrs fork session"
-                );
-                AgentError::bad_request(format!("Cannot fork the parent session: {error}"))
-            })?;
+        let mut session = fork_session(session_directory, conversation_id, &parent, boundary).map_err(|error| {
+            warn!(
+                conversation_id = %conversation_id,
+                parent_session_id = %fork.parent_session_id,
+                last_turn_id = fork.last_turn_id.as_deref().unwrap_or("HEAD"),
+                error = %error,
+                "Failed to materialize aionrs fork session"
+            );
+            AgentError::bad_request(format!("Cannot fork the parent session: {error}"))
+        })?;
         let dropped = sanitize_session_messages(&mut session.messages);
         info!(
             conversation_id = %conversation_id,

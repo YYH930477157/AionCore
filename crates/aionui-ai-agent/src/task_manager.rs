@@ -337,10 +337,16 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
                 let last_activity_at = agent.last_activity_at();
                 let idle_ms = now.saturating_sub(last_activity_at);
 
-                if agent_type != AgentType::Acp
-                    || !matches!(status, None | Some(ConversationStatus::Finished))
-                    || idle_ms <= idle_threshold_ms
-                {
+                let between_turns = match agent_type {
+                    AgentType::Acp => matches!(status, None | Some(ConversationStatus::Finished)),
+                    // aionrs runs in this process but holds the processes of its
+                    // MCP servers, and reports Pending until its first turn.
+                    AgentType::Aionrs => {
+                        matches!(status, Some(ConversationStatus::Pending | ConversationStatus::Finished))
+                    }
+                    _ => false,
+                };
+                if !between_turns || idle_ms <= idle_threshold_ms {
                     return None;
                 }
 
@@ -364,6 +370,17 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
                     return None;
                 }
 
+                if agent.holds_unsaved_state() {
+                    debug!(
+                        conversation_id = %entry.key(),
+                        ?status,
+                        idle_ms,
+                        reason = %"UnsavedState",
+                        "Idle scan: unsaved state protects idle agent"
+                    );
+                    return None;
+                }
+
                 if let Some(expires_at) = self.active_leases.active_until(entry.key()) {
                     debug!(
                         conversation_id = %entry.key(),
@@ -376,7 +393,10 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
                     return None;
                 }
 
-                let idle_class = if status.is_none() { "WarmupOnly" } else { "Finished" };
+                let idle_class = match status {
+                    None | Some(ConversationStatus::Pending) => "WarmupOnly",
+                    _ => "Finished",
+                };
                 info!(
                     conversation_id = %entry.key(),
                     ?agent_type,
@@ -436,6 +456,7 @@ mod tests {
         status: Option<ConversationStatus>,
         last_activity: AtomicI64,
         live_background_tasks: usize,
+        unsaved_state: bool,
         killed: Arc<std::sync::atomic::AtomicUsize>,
         event_tx: broadcast::Sender<AgentStreamEvent>,
     }
@@ -450,6 +471,7 @@ mod tests {
                 status,
                 last_activity: AtomicI64::new(now_ms()),
                 live_background_tasks: 0,
+                unsaved_state: false,
                 killed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 event_tx,
             }
@@ -479,6 +501,11 @@ mod tests {
             self.live_background_tasks = count;
             self
         }
+
+        fn with_unsaved_state(mut self) -> Self {
+            self.unsaved_state = true;
+            self
+        }
     }
 
     #[async_trait::async_trait]
@@ -500,6 +527,10 @@ mod tests {
         }
         fn live_background_tasks(&self) -> usize {
             self.live_background_tasks
+        }
+
+        fn holds_unsaved_state(&self) -> bool {
+            self.unsaved_state
         }
         fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
             self.event_tx.subscribe()
@@ -1200,12 +1231,12 @@ mod tests {
             ),
         );
 
-        // Non-ACP (Aionrs) + Finished + old activity → should NOT be collected
+        // Another type (Antigravity) + Finished + old activity → should NOT be collected
         insert(
-            "conv-aionrs",
+            "conv-antigravity",
             mock_instance(
-                MockAgent::new("conv-aionrs", Some(ConversationStatus::Finished))
-                    .with_agent_type(AgentType::Aionrs)
+                MockAgent::new("conv-antigravity", Some(ConversationStatus::Finished))
+                    .with_agent_type(AgentType::Antigravity)
                     .with_last_activity(now_ms() - 600_000),
             ),
         );
@@ -1214,6 +1245,36 @@ mod tests {
         assert_eq!(idle.len(), 2);
         assert!(idle.contains(&"conv-stale".to_owned()));
         assert!(idle.contains(&"conv-warmup-only".to_owned()));
+    }
+
+    // An hourly job opens a conversation each time; without this every one of
+    // them kept its MCP server processes until the app was closed.
+    #[test]
+    fn collect_idle_finds_stale_aionrs_tasks_between_turns() {
+        let factory: AgentFactory = Arc::new(|_| async { unreachable!() }.boxed());
+        let mgr = WorkerTaskManagerImpl::new(factory);
+        let stale = |id: &str, status: ConversationStatus| {
+            MockAgent::new(id, Some(status))
+                .with_agent_type(AgentType::Aionrs)
+                .with_last_activity(now_ms() - 600_000)
+        };
+        for agent in [
+            stale("finished", ConversationStatus::Finished),
+            stale("opened-only", ConversationStatus::Pending),
+            stale("running", ConversationStatus::Running),
+            stale("mode-changed", ConversationStatus::Finished).with_unsaved_state(),
+            stale("recent", ConversationStatus::Finished).with_last_activity(now_ms()),
+        ] {
+            let id = agent.conversation_id.clone();
+            let cell: OnceCell<ManagedAgentTask> = OnceCell::new();
+            cell.set(managed_instance(mock_instance(agent))).ok();
+            mgr.tasks.insert(id, Arc::new(cell));
+        }
+
+        let mut idle = mgr.collect_idle(300_000);
+        idle.sort();
+
+        assert_eq!(idle, ["finished", "opened-only"]);
     }
 
     #[test]

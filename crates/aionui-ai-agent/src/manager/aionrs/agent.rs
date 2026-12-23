@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -41,6 +42,7 @@ use crate::types::{AionrsResolvedConfig, SendMessageData};
 use super::compact_window::apply_engine_compact_window;
 use super::content::build_content_blocks;
 use super::error::{aionrs_engine_error_to_send_error, aionrs_runtime_error_summary};
+use super::session_store::create_session;
 
 fn resolve_aionui_config(cli_args: &CliArgs) -> Result<Config, AgentError> {
     let mut config =
@@ -121,6 +123,14 @@ pub struct AionrsAgentManager {
     approval_manager: Arc<ToolApprovalManager>,
     confirmations: Arc<RwLock<Vec<Confirmation>>>,
     reasoning_effort: RwLock<Option<String>>,
+    /// Mode and effort this agent was built with: what differs from them later
+    /// was chosen in the chat and may be saved nowhere.
+    built_mode: String,
+    built_effort: Option<String>,
+    /// The user answered a request with "always allow".
+    always_allowed: AtomicBool,
+    /// The history is written to disk after every turn.
+    saves_history: bool,
     final_input_dump: Option<AionrsFinalInputDumpContext>,
     /// Signalled by `cancel()` to abort an in-flight `engine.run()` via
     /// `tokio::select!` in `send_message()`.
@@ -276,17 +286,36 @@ impl AionrsAgentManager {
             config.mcp.servers.extend(config_extra.extra_mcp_servers.clone());
         }
 
-        let is_resume = resume_session.is_some();
-        let provider_label = config.provider_label.clone();
+        let session = match resume_session {
+            Some(session) => {
+                info!(
+                    conversation_id = %conversation_id,
+                    session_id = %session.id,
+                    message_count = session.messages.len(),
+                    "Resuming aionrs session"
+                );
+                Some(session)
+            }
+            None => create_session(
+                &config_extra.session_directory,
+                &conversation_id,
+                &config.provider_label,
+                &config.model,
+                &workspace,
+            )
+            .map_err(|error| {
+                error!(
+                    conversation_id = %conversation_id,
+                    error,
+                    "Failed to init session, continuing without persistence"
+                );
+            })
+            .ok(),
+        };
+        let saves_history = session.is_some();
 
         let mut bootstrap = AgentBootstrap::new(config, &workspace, sink).runtime_env(runtime_env);
-        if let Some(session) = resume_session {
-            info!(
-                conversation_id = %conversation_id,
-                session_id = %session.id,
-                message_count = session.messages.len(),
-                "Resuming aionrs session"
-            );
+        if let Some(session) = session {
             bootstrap = bootstrap.resume(session);
         }
 
@@ -329,13 +358,6 @@ impl AionrsAgentManager {
                 );
             }
         }
-        if !is_resume && let Err(e) = engine.init_session(&provider_label, &workspace, Some(&conversation_id)) {
-            error!(
-                conversation_id = %conversation_id,
-                error = %ErrorChain(&*e),
-                "Failed to init session, continuing without persistence"
-            );
-        }
 
         let approval_manager = Arc::new(ToolApprovalManager::new());
 
@@ -372,9 +394,13 @@ impl AionrsAgentManager {
             engine: Mutex::new(engine),
             slash_commands,
             mcp_managers: result.mcp_managers,
+            built_mode: approval_manager.current_mode(),
             approval_manager,
             confirmations,
+            built_effort: reasoning_effort.clone(),
             reasoning_effort: RwLock::new(reasoning_effort),
+            always_allowed: AtomicBool::new(false),
+            saves_history,
             final_input_dump,
             cancel_notify: Arc::new(Notify::new()),
             turn_finished_notify: Arc::new(Notify::new()),
@@ -470,6 +496,17 @@ impl IAgentTask for AionrsAgentManager {
 
     fn last_activity_at(&self) -> TimestampMs {
         self.runtime.last_activity_at()
+    }
+
+    fn holds_unsaved_state(&self) -> bool {
+        let effort_changed = self
+            .reasoning_effort
+            .read()
+            .is_ok_and(|effort| *effort != self.built_effort);
+        !self.saves_history
+            || self.always_allowed.load(Ordering::Relaxed)
+            || self.approval_manager.current_mode() != self.built_mode
+            || effort_changed
     }
 
     fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
@@ -643,6 +680,7 @@ impl AionrsAgentManager {
             );
         } else {
             let scope = if always_allow {
+                self.always_allowed.store(true, Ordering::Relaxed);
                 ApprovalScope::Always
             } else {
                 ApprovalScope::Once

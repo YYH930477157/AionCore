@@ -60,6 +60,7 @@ pub use idle_scanner::{
     IdleCleanupCoordinator, resolve_idle_config_from_env, start_idle_scanner, start_idle_scanner_with_coordinator,
 };
 pub use manager::acp::RequiredFullAutoApplication;
+pub use manager::aionrs::AionrsSessionDeleteHook;
 pub use persistence::AcpSessionSyncService;
 pub use pre_tool_guard::{ConversationToolGuard, ToolGuardDecision};
 pub use protocol::error::AcpError;

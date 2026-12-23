@@ -65,6 +65,14 @@ pub trait IAgentTask: Send + Sync {
         0
     }
 
+    /// Whether closing the agent now would lose something the user expects to
+    /// find again: a permission mode or an "always allow" given in the chat and
+    /// saved nowhere, or a history that could not be written. Such an agent is
+    /// not closed for being idle.
+    fn holds_unsaved_state(&self) -> bool {
+        false
+    }
+
     /// Subscribe to the agent's stream event channel.
     fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent>;
 
@@ -258,6 +266,12 @@ impl AgentInstance {
     /// background subagents) still in flight.
     pub fn live_background_tasks(&self) -> usize {
         self.as_task().live_background_tasks()
+    }
+
+    /// Whether an idle close would lose something the user expects to find
+    /// again. See `IAgentTask::holds_unsaved_state`.
+    pub fn holds_unsaved_state(&self) -> bool {
+        self.as_task().holds_unsaved_state()
     }
 
     /// Subscribe to the stream event channel.

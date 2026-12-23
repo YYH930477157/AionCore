@@ -4068,7 +4068,7 @@ fn is_idle_collectable_team_member(task: &AgentInstance, now: TimestampMs, idle_
     ) {
         return false;
     }
-    now.saturating_sub(task.last_activity_at()) > idle_threshold_ms
+    !task.holds_unsaved_state() && now.saturating_sub(task.last_activity_at()) > idle_threshold_ms
 }
 
 #[cfg(test)]
@@ -4109,6 +4109,7 @@ mod tests {
         event_tx: broadcast::Sender<AgentStreamEvent>,
         status: Option<ConversationStatus>,
         last_activity_at: TimestampMs,
+        unsaved_state: bool,
     }
 
     impl ModeSettingAgent {
@@ -4129,7 +4130,13 @@ mod tests {
                 event_tx,
                 status: None,
                 last_activity_at: now_ms(),
+                unsaved_state: false,
             }
+        }
+
+        fn with_unsaved_state(mut self) -> Self {
+            self.unsaved_state = true;
+            self
         }
 
         fn idle_finished(conversation_id: &str) -> Self {
@@ -4181,6 +4188,10 @@ mod tests {
 
         fn last_activity_at(&self) -> TimestampMs {
             self.last_activity_at
+        }
+
+        fn holds_unsaved_state(&self) -> bool {
+            self.unsaved_state
         }
 
         fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
@@ -5391,6 +5402,15 @@ mod tests {
         let task = AgentInstance::Mock(Arc::new(ModeSettingAgent::idle_pending_aionrs("aionrs-idle")));
 
         assert!(super::is_idle_collectable_team_member(&task, now_ms(), 300_000));
+    }
+
+    #[test]
+    fn idle_collectable_team_member_rejects_a_member_with_unsaved_state() {
+        let task = AgentInstance::Mock(Arc::new(
+            ModeSettingAgent::idle_pending_aionrs("aionrs-mode-changed").with_unsaved_state(),
+        ));
+
+        assert!(!super::is_idle_collectable_team_member(&task, now_ms(), 300_000));
     }
 
     #[test]

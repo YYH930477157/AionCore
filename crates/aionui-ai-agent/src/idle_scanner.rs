@@ -7,7 +7,7 @@ use tracing::{debug, info, warn};
 
 use crate::task_manager::IWorkerTaskManager;
 
-/// Default idle timeout for solo (single-chat) ACP agents (10 minutes).
+/// Default idle timeout for solo (single-chat) agents (10 minutes).
 const DEFAULT_SOLO_IDLE_TIMEOUT_SECS: i64 = 10 * 60;
 
 /// Default idle timeout for team sessions (30 minutes).
@@ -34,7 +34,7 @@ pub trait IdleCleanupCoordinator: Send + Sync {
 
 /// Start the background idle agent scanner.
 ///
-/// Periodically scans active tasks and kills ACP agents that have been
+/// Periodically scans active tasks and kills ACP and aionrs agents that have been
 /// idle (finished or warmup-only + no activity) beyond the configured threshold.
 ///
 /// The scanner runs until the provided `shutdown` signal resolves.

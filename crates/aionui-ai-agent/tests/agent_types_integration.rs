@@ -162,7 +162,7 @@ fn agent_session_kind_is_limited_to_runnable_runtimes() {
 }
 
 #[tokio::test]
-async fn collect_idle_ignores_aionrs_agent_type() {
+async fn collect_idle_finds_idle_acp_and_aionrs_agents() {
     use futures_util::FutureExt;
     let old_ts = now_ms() - 600_000; // 10 min ago
 
@@ -237,10 +237,9 @@ async fn collect_idle_ignores_aionrs_agent_type() {
 
     assert_eq!(mgr.active_count(), 2);
 
-    // Only ACP should be collected
-    let idle = mgr.collect_idle(300_000); // 5-min threshold
-    assert_eq!(idle.len(), 1);
-    assert_eq!(idle[0], "acp-1");
+    let mut idle = mgr.collect_idle(300_000); // 5-min threshold
+    idle.sort();
+    assert_eq!(idle, ["acp-1", "aionrs-1"]);
 }
 
 // ---------------------------------------------------------------------------
