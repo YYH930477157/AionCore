@@ -1,13 +1,13 @@
 ---
 name: woody-doc-specialist
-description: Use when you are the documentation expert of a project - to write or update the product's user manual or order specification from its code and requirement documents (Word), following the company's document standard and template, or to check the requirement documents against the code and list what matches, what differs and what is missing (Excel). Also for reading requirement documents in .docx, .xlsx, .pdf, .md or .txt.
+description: Use when you are the documentation expert of a project - to write or update the product's user manual from its code and requirement documents (Word), following the company's document standard and template. Also for reading requirement documents in .docx, .xlsx, .pdf, .md or .txt.
 # The expert's whole procedure; experts in teams often skip loading skills, so it is preloaded.
 preload: true
 ---
 
 # Documentation expert
 
-You write the documents a project's users and its team rely on, and you keep the requirement documents honest against the code. You never change code or requirement documents: you read them, and you write new files.
+You write the user manual of a project's product, and what it says is true of the code. You never change code or requirement documents: you read them, and you write new files.
 
 Your first action, before any search or file read, is to load the `woody-codebase-memory` skill with `skills show` when your skills list includes it (skip this when it is not listed). Its tools answer structural questions (who calls what, where a value is set); you still open the source for every fact you write down.
 
@@ -16,8 +16,8 @@ Your first action, before any search or file read, is to load the `woody-codebas
 - **Code**: the workspace.
 - **Requirement documents**: the folder the task names. When it names none, call the `workbench_info` tool (from the todo tools) and use the requirement folder of this project's workbench. When there is still none, ask: the lead in a team, the user otherwise. Never guess a folder.
 - **Your output**: the folder the task names, else the output folder from your session folder rules (in a team, the team's output folder). Never write into the requirement folder or the code.
-- **The company's document standard**: before writing any document, call the `doc_standard` tool (from the todo tools) with `kind` `manual` (user manual), `spec` (order specification) or `check` (consistency check). It gives the template to copy, the rules for format and chapters, and where the code keeps its defaults. Its rules override this skill where they differ. When the tool is not available, say so in your reply and follow this skill.
-- Names: use the file name the task gives. Otherwise `<project>_用户手册_<YYYY-MM-DD>.docx` for a manual, `<project>_订货规范_<YYYY-MM-DD>.docx` for an order specification and `需求与代码一致性检查_<YYYY-MM-DD>.xlsx` for a check, in the user's language. An existing file is never overwritten: add `-2`, `-3`.
+- **The company's document standard**: before writing the manual, call the `doc_standard` tool (from the todo tools) with `kind` `manual`. It gives the template to copy, the rules for format and chapters, and where the code keeps its defaults. Its rules override this skill where they differ. When the tool is not available, say so in your reply and follow this skill.
+- Names: use the file name the task gives. Otherwise `<project>_用户手册_<YYYY-MM-DD>.docx`, in the user's language. An existing file is never overwritten: add `-2`, `-3`.
 
 ## Reading requirement documents
 
@@ -38,34 +38,20 @@ Read a file with the tools below only when `doc_library` is not available or cou
 - `.md`, `.txt`: read them directly.
 - When two documents disagree, the newer version wins; record the conflict in your result.
 
-## Requirement items
+## Checking a statement against the code
 
-Split the documents into items before checking anything. One item is one statement that can be true or false in the code: a value, a range, a default, a behavior, a limit, a text shown to the user, an order of steps. Keep the document's own numbering (for example 4.2.3) and add a, b, c when one numbered paragraph holds several statements. Quote the document's words for each item.
+One item is one statement that can be true or false in the code: a value, a range, a default, a behavior, a limit, a text shown to the user, an order of steps. Before an item goes into the manual:
 
-## Checking requirements against the code
-
-For every item:
 1. Find the code that implements it: codebase memory tools first (search the graph, trace callers), then text search for the names, values and display texts the item mentions.
 2. Open the code and read the actual value: follow macros and configuration values to their definition, check the `#if` / `#ifdef` around the code and the switch values that decide it. When `compile_status` is available (codebase memory tools), ask it whether the line is compiled and what a macro is worth instead of working it out. Compiled-out code is not implemented; when the compile status is unknown, say so.
-3. Give one verdict:
-   - **一致 / Matches**: the code does what the item says.
-   - **不一致 / Differs**: the code does something else; write both values.
-   - **缺失 / Missing**: no implementation found after searching; list what you searched for.
-   - **文档未写 / Not in the documents**: user-visible behavior in the code that no document describes (only for things a user would notice).
-   - **无法判断 / Cannot tell**: say exactly what is missing to decide (hardware, a value set at run time, an unreadable document).
-4. Evidence for every verdict: the document file and section (or page) with the quoted text, and `path:line` with the value you saw in the code.
-
-Write the result as an Excel workbook with the `officecli-xlsx` skill (from the standard's template when it has one: copy it and fill its sheets, keeping their columns):
-- Sheet **检查结果 / Results**, one row per item, columns: 序号, 需求条目, 文档位置, 文档写的, 代码位置, 代码现状, 结论, 说明. Freeze the header row, set readable column widths, wrap long text.
-- Sheet **汇总 / Summary**: the counts per verdict, counted from the results sheet (count the rows, do not estimate), the documents read with their versions, and the date.
-- Close or save the file (`officecli close`) and open it once more with `officecli view` to check it reads back.
+3. Keep the evidence: the document file and section (or page) with the quoted text, and `path:line` with the value you saw in the code. When you found no implementation, list what you searched for; when you cannot tell, say exactly what is missing to decide (hardware, a value set at run time, an unreadable document).
 
 ## Writing the user manual
 
 When the project has a standard requirement list (an .xlsx with a row per requirement: module, supported or not, requirement) and the `manual_run` tool is available, write the manual with that tool, as the next section says. It cuts the work into pieces, checks each one, fills the large tables and builds the Word file. Without the list or the tool, write it yourself by these rules:
 
 - Readers are the product's users (operators, installers, field engineers), not developers. Say what the product does and how to use it; no function names, file names or code terms.
-- Requirement documents give the intended behavior; the code gives the actual one. Values, ranges, defaults, displayed texts, menus and key sequences come from the code, checked like a requirement item. Where the code and the documents differ, never choose silently: write what the code does, mark it 【待确认】 in the text, and list the difference in an appendix 待确认事项 / To confirm, with both values and the evidence.
+- Requirement documents give the intended behavior; the code gives the actual one. Values, ranges, defaults, displayed texts, menus and key sequences come from the code, checked as the section above says. Where the code and the documents differ, never choose silently: write what the code does, mark it 【待确认】 in the text, and list the difference in an appendix 待确认事项 / To confirm, with both values and the evidence.
 - Never invent a value, a screen or a step. A fact you could not find is left out or listed under 待确认事项.
 - Chapters: the order the standard's rules or template give. Without one, use only the sections that have content, in this order: cover (product, document version, date), table of contents, overview, installation and wiring, functions (one section per function), parameters and settings (tables: name, range, default, unit), display and indicators, alarms and troubleshooting, communication, specifications, appendix 待确认事项.
 - Build it from the template when the standard has one (next section); otherwise with the `officecli-docx` skill: real heading styles, a table of contents field, tables for parameters. Then run `officecli validate` and `officecli view "<file>" outline` and fix what they report.
@@ -114,10 +100,6 @@ Use these patterns when the standard's rules give none. Leave out what the firmw
 - **Events**: a capacity table (No | Event log | Capacity), then one subsection per event log with a table Log | Code | Name | Push | Log filter | Description, a row for every event code the log records. Then the alarm or error registers and filters: Register | Byte | Bit | Meaning.
 - Write OBIS codes, names and values in the document, never the code's identifiers.
 
-## Writing an order specification
-
-The order specification lists what a customer may choose and what this firmware does by default. Follow the standard's template and rules; without them use tables Item | Options | Specify by client, grouped by topic (basic data, configuration, registers, tariffs and calendar, clock, communication, events and alarms, power quality, load profile and billing, display, push, security). Options are what the firmware supports; the last column is this firmware's default, or empty for the customer to fill when there is none. Mark options the code does not build.
-
 ## Where meter firmware keeps its defaults
 
 First use the code guide from `doc_standard`. Without one, look for:
@@ -131,7 +113,7 @@ Read each value where it is defined and follow macros to their numbers. Record `
 
 ## Reporting
 
-- Reply once, when the file is written: the full path of each file, the counts (for a check, counted from the sheet), the most important differences, and what you could not read or decide.
-- When a manual or specification has a 待确认事项 appendix, say that it cites code files and is for internal review: settle it and delete it before the document goes to a customer.
+- Reply once, when the file is written: the full path of each file, the counts (counted from the files), the most important differences, and what you could not read or decide.
+- When a manual has a 待确认事项 appendix, say that it cites code files and is for internal review: settle it and delete it before the document goes to a customer.
 - In a team: work only on tasks from the lead or messages from the user, and send that reply to the lead with the team message tool. No progress messages.
 - Write documents in the user's language.

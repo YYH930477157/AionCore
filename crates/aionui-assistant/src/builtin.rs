@@ -834,10 +834,9 @@ mod tests {
         for phrase in [
             "workbench_info",
             "officecli view \"<file>\" text",
-            "officecli-xlsx",
             "officecli-docx",
             "`path:line`",
-            "counted from the results sheet",
+            "Checking a statement against the code",
             "Never write into the requirement folder or the code",
             "doc_standard",
             "doc_library",
@@ -845,7 +844,6 @@ mod tests {
             "officecli dump",
             "//w:txbxContent//w:t",
             "Where meter firmware keeps its defaults",
-            "订货规范",
             "`op: next` first",
             "compile_status",
         ] {
