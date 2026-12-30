@@ -479,7 +479,9 @@ impl ConversationService {
     }
 
     /// Add the ids of the assistant's built-in MCP servers to its binding. A server
-    /// the user switched off, or one this install does not have, is left out.
+    /// the user switched off, or one this install does not have, is left out. The
+    /// client registers its todo tools without the built-in flag, so that every plain
+    /// chat gets them; the name in the manifest is what counts here.
     async fn with_assistant_builtin_mcp_ids(
         &self,
         user_id: &str,
@@ -508,7 +510,7 @@ impl ConversationService {
             .await
             .map_err(|e| ConversationError::internal(format!("Failed to list MCP servers: {e}")))?;
         for name in &names {
-            if let Some(row) = rows.iter().find(|row| row.builtin && row.enabled && &row.name == name)
+            if let Some(row) = rows.iter().find(|row| row.enabled && &row.name == name)
                 && !ids.contains(&row.id)
             {
                 ids.push(row.id.clone());

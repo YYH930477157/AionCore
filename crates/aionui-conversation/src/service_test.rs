@@ -8977,6 +8977,34 @@ async fn a_builtin_assistant_brings_its_builtin_mcp_servers_to_scheduled_tasks_a
         .unwrap()
         .unwrap();
     assert!(team.session_mcp_servers.is_empty());
+
+    // The client registers its todo tools without the built-in flag: they come along all the same.
+    let todo = aionui_db::IMcpServerRepository::create(
+        mcp_repo.as_ref(),
+        aionui_db::CreateMcpServerParams {
+            user_id: "user-1",
+            name: "aionui-todo",
+            description: None,
+            enabled: true,
+            transport_type: "stdio",
+            transport_config: r#"{"command":"node","args":["todo.js"]}"#,
+            tools: None,
+            original_json: None,
+            builtin: false,
+        },
+    )
+    .await
+    .unwrap();
+    svc.with_assistant_builtin_mcps(std::collections::HashMap::from([(
+        "verifier".to_string(),
+        vec!["aionui-todo".to_string()],
+    )]));
+    let team = svc
+        .resolve_assistant_mcp_selection("user-1", "verifier")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(team.mcp_server_ids, vec![todo.id]);
 }
 
 #[tokio::test]

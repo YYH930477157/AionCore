@@ -1319,6 +1319,9 @@
         "woody-codebase-memory"
       ],
       "disabled_builtin_skills": [],
+      "builtin_mcps": [
+        "aionui-todo"
+      ],
       "rule_file": "rules/woody-doc-specialist.{locale}.md",
       "prompts": [
         "Write the user manual for this project from the code and the requirement documents",

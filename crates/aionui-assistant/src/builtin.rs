@@ -786,7 +786,14 @@ mod tests {
             .filter(|assistant| !assistant.builtin_mcps.is_empty())
             .map(|assistant| assistant.id.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(others.len(), 2, "only the butler and the verifier: {others:?}");
+        assert_eq!(
+            others.len(),
+            3,
+            "the butler, the verifier and the documentation expert: {others:?}"
+        );
+        // manual_run is one of the todo tools. An expert added to a team later had none of them.
+        let writer = reg.get("woody-doc-specialist").expect("documentation expert");
+        assert_eq!(writer.builtin_mcps, vec!["aionui-todo".to_owned()]);
 
         let verifier = reg.get("woody-verifier").expect("verifier");
         assert_eq!(verifier.agent_ref, "aionrs");
@@ -845,6 +852,7 @@ mod tests {
             "//w:txbxContent//w:t",
             "Where meter firmware keeps its defaults",
             "`op: next` first",
+            "`op: write` at once",
             "compile_status",
         ] {
             assert!(text.contains(phrase), "skill says: {phrase}");
@@ -861,6 +869,7 @@ mod tests {
                     && rule.contains("doc_library"),
                 "{locale}"
             );
+            assert!(rule.contains("`op: write`"), "{locale} hands a manual over to Woody");
             assert!(
                 rule.contains("woody-codebase-memory"),
                 "{locale} loads the codebase skill"
